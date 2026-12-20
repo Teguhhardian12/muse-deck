@@ -54,6 +54,14 @@ that account's route status (`off` / `connecting` / `connected` + exit IP /
 The bottom status strip and top-bar chip show the **active account's** route
 state and exit IP.
 
+## Known gap
+
+The native Android app under `android/` (Kotlin, separate from the Tauri
+desktop app) has **not** been migrated yet: it still carries the upstream
+VPN code (`TunnelManager.kt`, `WgConf.kt`, `VpnState.kt`). The desktop app
+(Windows / macOS / Linux) is the per-account-proxy build described above.
+Android parity is a follow-up.
+
 ## Download
 
 Builds come from this fork's own
