@@ -58,7 +58,12 @@ jobs:
       - name: Build debug APK
         working-directory: android
         run: ./gradlew assembleDebug --stacktrace
+      # The old smoke script (scripts/android_emulator_test.py) drove the
+      # removed VPN switch / VpnService consent / .conf-import flow, so it
+      # is skipped until it is rewritten for the per-account proxy flow.
+      # The unit tests + lint + assembleDebug steps above still gate this job.
       - name: Run emulator smoke test
+        if: false
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 36
