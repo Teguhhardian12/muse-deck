@@ -105,11 +105,12 @@ fun sanitizeLanguage(value: String, fallback: String = "en-US"): String =
  */
 fun effectiveIsolation(
     settings: IsolationSettings,
-    @Suppress("UNUSED_PARAMETER") vpnDesired: Boolean,
-    profileName: String?,
-    endpoint: String?
+    proxyHost: String?
 ): EffectiveIsolation {
-    val detected = detectLocation(profileName, endpoint)
+    // Auto mengikuti hostname proxy akun ini (mis. "sg.…", "hnd-287.…");
+    // tanpa proxy atau lokasi tak terdeteksi -> pasangan netral UTC/en-US,
+    // tidak pernah nilai sistem asli.
+    val detected = proxyHost?.let { detectLocation(it, null) }
     val autoZone = detected?.first ?: "UTC"
     val autoLang = detected?.second ?: "en-US"
     val zone = when (settings.tzMode) {

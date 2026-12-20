@@ -27,8 +27,8 @@ class CryptoTest {
     @Test
     fun `kunci salah dan blob rusak ditolak pesan plain`() {
         val blob = Crypto.encrypt(aesKey(), "isi config")
-        assertThrows(WgConfException::class.java) { Crypto.decrypt(aesKey(), blob) }
-        assertThrows(WgConfException::class.java) { Crypto.decrypt(aesKey(), "bukan base64!!") }
-        assertThrows(WgConfException::class.java) { Crypto.decrypt(aesKey(), "aGVsbG8=") }
+        assertThrows(SecretException::class.java) { Crypto.decrypt(aesKey(), blob) }
+        assertThrows(SecretException::class.java) { Crypto.decrypt(aesKey(), "bukan base64!!") }
+        assertThrows(SecretException::class.java) { Crypto.decrypt(aesKey(), "aGVsbG8=") }
     }
 }

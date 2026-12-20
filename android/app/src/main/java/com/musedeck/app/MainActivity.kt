@@ -78,17 +78,17 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 /**
- * Muse Deck Android: banyak akun Muse (WebView profil terisolasi) + VPN
+ * Muse Deck Android: banyak akun Muse (WebView profil terisolasi), tiap
+ * akun bisa punya proxy HTTP/SOCKS5 sendiri
  * WireGuard tanam satu klik, GLOBAL untuk seluruh aplikasi.
  *
- * Fail-closed: selama VPN menyambung/gagal, overlay menutup WebView,
+ * Fail-closed: selama proxy akun aktif menyambung/gagal, overlay menutup WebView,
  * shouldInterceptRequest menolak semua muatan, dan muse.ai tidak dimuat
  * sebelum IP terbukti berganti lewat tunnel.
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var store: Store
-    private lateinit var tunnelManager: TunnelManager
 
     // Bahasa tampilan aplikasi (English/Bahasa Indonesia). Terpisah
     // dari bahasa halaman privacy isolation; mengganti ini tidak
@@ -106,10 +106,9 @@ class MainActivity : AppCompatActivity() {
     }
     // Download/file/update: serial supaya nama file unik tidak race.
     private val io = Executors.newSingleThreadExecutor()
-    // Kontrol VPN (connect/stop/monitor/probe) di antrean sendiri:
-    // download besar yang jalan ber menit-menit tidak boleh menahan
-    // toggle VPN, dan probe monitor tidak menumpuk di belakangnya.
-    private val vpnIo = Executors.newSingleThreadExecutor()
+    // Kontrol proxy (verifikasi exit IP, monitor) di antrean sendiri:
+    // download besar tidak boleh menahan verifikasi proxy akun.
+    private val proxyIo = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var accounts = mutableListOf<Account>()
@@ -135,23 +134,19 @@ class MainActivity : AppCompatActivity() {
         }
         store.saveAccounts(snapshot)
     }
-    private var profiles = mutableListOf<VpnProfile>()
     private var activeAccountId: String? = null
     private val webViews = mutableMapOf<String, WebView>()
     private var multiProfileSupported = false
 
     @Volatile
-    private var vpnState = VpnState()
-    // Waktu stop tunnel yang disengaja (ganti profil/matikan).
-    // Callback DOWN dari stop lama bisa tiba terlambat; yang tiba
-    // dalam jendela singkat sesudah stop disengaja bukan kegagalan.
-    // Drop sungguhan sesudah itu tetap tertangkap callback/monitor/
-    // probe koneksi.
-    @Volatile
-    private var intentionalStopAtMs = 0L
+    private var route = ProxyRouteState()
     private var lastDirectIp: String? = null
-    private var vpnWasFailed = false
-    private var pendingConnectProfile: VpnProfile? = null
+    // Forwarder loopback untuk akun aktif yang ber-proxy (satu-satunya:
+    // ProxyController WebView berlaku untuk seluruh proses).
+    private var proxyServer: LocalProxyServer? = null
+    private var proxyMonitorGeneration: Long = -1
+    @Volatile
+    private var proxyMonitorInFlight = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var fileChooserAccountId: String? = null
     private var fileChooserFromPopup = false
@@ -205,7 +200,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var activeAccountLabel: TextView
     private var routeChip: TextView? = null
     private var bellBadge: TextView? = null
-    private lateinit var manageProfilesButton: Button
     private var addAccountBtn: Button? = null
 
     // ---- Layar Akun full-screen + radar + decision inbox ----
@@ -239,7 +233,6 @@ class MainActivity : AppCompatActivity() {
     private var tourHighlighted: Pair<View, Drawable?>? = null
     private lateinit var statusText: TextView
     private lateinit var ipText: TextView
-    private lateinit var vpnSwitch: SwitchCompat
     private lateinit var retryButton: Button
     private lateinit var webContainer: FrameLayout
     private lateinit var blockedOverlay: ScrollView
@@ -304,61 +297,6 @@ class MainActivity : AppCompatActivity() {
         }
 
     // ---------------- Activity result launchers ----------------
-
-    private val vpnConsentLauncher =
-        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val profile = pendingConnectProfile
-            pendingConnectProfile = null
-            if (result.resultCode == RESULT_OK && profile != null) {
-                connectVpn(profile)
-            } else if (result.resultCode == RESULT_OK &&
-                store.vpnDesiredOn
-            ) {
-                // Proses mati selagi dialog izin tampil: profil yang
-                // menunggu hilang dari memori, tapi izin DIBERIKAN dan
-                // keinginan VPN tercatat. Jangan jatuh ke direct
-                // (fail-open) — sambungkan profil terpilih lagi.
-                val selected = profiles.firstOrNull {
-                    it.id == store.selectedProfileId
-                } ?: profiles.firstOrNull()
-                if (selected != null) {
-                    store.selectedProfileId = selected.id
-                    connectVpn(selected)
-                } else {
-                    dispatch(VpnEvent.ConnectStart("", "", lastDirectIp))
-                    dispatch(
-                        VpnEvent.ConnectFail(
-                            s(
-                                "Profil VPN terpilih tidak ditemukan. " +
-                                    "Trafik diblokir supaya IP asli " +
-                                    "tidak bocor. Impor profil .conf, " +
-                                    "atau matikan VPN.",
-                                "The selected VPN profile was not " +
-                                    "found. Traffic is blocked so your " +
-                                    "real IP does not leak. Import a " +
-                                    ".conf profile, or turn the VPN off."
-                            )
-                        )
-                    )
-                    renderState()
-                }
-            } else {
-                store.vpnDesiredOn = false
-                dispatch(VpnEvent.GoDirect(lastDirectIp))
-                vpnIo.execute {
-                    intentionalStopAtMs = System.currentTimeMillis()
-                    tunnelManager.stop()
-                }
-                toast(s("Izin VPN tidak diberikan. VPN tetap mati.",
-                    "VPN permission was not granted. The VPN stays off."))
-                renderState()
-            }
-        }
-
-    private val importLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) importConf(uri)
-        }
 
     private val fileChooserLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -466,7 +404,7 @@ class MainActivity : AppCompatActivity() {
             refreshFiles()
         }
 
-    // Izin notifikasi peristiwa (VPN/download/suara).
+    // Izin notifikasi peristiwa (proxy/download/suara).
     private val eventNotificationPermissionLauncher =
         registerForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -536,7 +474,6 @@ class MainActivity : AppCompatActivity() {
             null
         }
         store = Store(this)
-        tunnelManager = TunnelManager(this)
         hubSort = parseHubSort(store.hubSortRaw)
         activityLog = store.activityLog()
         // Cek data lama SEBELUM akun bawaan dibuat: pengguna baru harus
@@ -573,7 +510,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             accounts.firstOrNull()?.id
         }
-        profiles = store.loadProfiles()
 
         when (
             onboardingStage(
@@ -607,7 +543,7 @@ class MainActivity : AppCompatActivity() {
     private fun systemLanguage(): String? =
         resources.configuration.locales.get(0)?.language
 
-    /** UI utama + startup VPN fail-closed. Sekali saja per proses. */
+    /** UI utama + startup proxy fail-closed. Sekali saja per proses. */
     private fun startMainUi() {
         if (mainUiStarted) return
         mainUiStarted = true
@@ -623,31 +559,6 @@ class MainActivity : AppCompatActivity() {
         saveAccounts()
         buildUi()
         renderAccounts()
-
-        tunnelManager.onTunnelStateChanged = { state ->
-            if (state == com.wireguard.android.backend.Tunnel.State.DOWN &&
-                System.currentTimeMillis() - intentionalStopAtMs > 3_000L &&
-                (vpnState.status == VpnStatus.CONNECTED ||
-                    vpnState.status == VpnStatus.CONNECTING)
-            ) {
-                runOnUiThread {
-                    vpnWasFailed = true
-                    EventNotifications.notifyVpnDropped(this, store)
-                    dispatch(
-                        VpnEvent.ConnectFail(
-                            s(
-                                "Tunnel VPN putus. Trafik diblokir supaya IP asli tidak bocor. " +
-                                    "Klik Coba lagi, atau matikan VPN.",
-                                "The VPN tunnel dropped. Traffic is blocked so your real IP " +
-                                    "does not leak. Tap Try again, or turn the VPN off."
-                            )
-                        )
-                    )
-                    stopAllLoading()
-                    renderState()
-                }
-            }
-        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -666,7 +577,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 val web = activeWebView()
-                if (web != null && web.canGoBack() && !vpnState.blocked) {
+                if (web != null && web.canGoBack() && !routeBlocked()) {
                     web.goBack()
                 } else {
                     // Jangan bunuh proses: tunnel + sesi akun tetap hidup.
@@ -675,62 +586,31 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Startup menghormati keadaan terakhir (fail-closed).
-        val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
+        // Startup: akun aktif dimuat lewat rute proxy-nya sendiri
+        // (verifikasi exit IP dulu; gagal = terblokir, bukan direct).
         val activeSleeping =
             accounts.firstOrNull { it.id == activeAccountId }?.sleeping == true
-        when {
-            store.vpnDesiredOn && selected != null -> {
-                showAccount(activeAccountId!!, loadHome = false)
-                requestConnect(selected)
-            }
-            store.vpnDesiredOn -> {
-                // VPN diinginkan tapi profil terpilih hilang/terhapus:
-                // tetap fail-closed, jangan diam-diam direct.
-                showAccount(activeAccountId!!, loadHome = false)
-                dispatch(VpnEvent.ConnectStart("", "", lastDirectIp))
-                dispatch(
-                    VpnEvent.ConnectFail(
-                        s(
-                            "Profil VPN terpilih tidak ditemukan. Trafik " +
-                                "diblokir supaya IP asli tidak bocor. Impor " +
-                                "profil .conf, atau matikan VPN.",
-                            "The selected VPN profile was not found. " +
-                                "Traffic is blocked so your real IP does " +
-                                "not leak. Import a .conf profile, or " +
-                                "turn the VPN off."
-                        )
-                    )
-                )
-            }
-            activeSleeping -> {
-                showAccount(activeAccountId!!, loadHome = false)
-                refreshDirectIp()
-            }
-            else -> {
-                showAccount(activeAccountId!!, loadHome = true)
-                refreshDirectIp()
-            }
-        }
+        showAccount(activeAccountId!!, loadHome = !activeSleeping)
+        refreshDirectIp()
         renderState()
         // Halaman uji emulator (debug saja): origin muse.ai supaya
         // getUserMedia memicu dialog izin native yang sama seperti
-        // voice input asli. Fail-closed tetap berlaku: saat VPN
+        // voice input asli. Fail-closed tetap berlaku: saat proxy
         // memblokir, halaman uji tidak dimuat.
         val testKind = testMediaKind
-        if (testKind != null && !vpnState.blocked) {
+        if (testKind != null && !routeBlocked()) {
             activeWebView()?.loadDataWithBaseURL(
                 HOME_URL, debugMediaTestPage(testKind), "text/html", "utf-8",
                 HOME_URL
             )
         }
-        if (testAutofill && !vpnState.blocked) {
+        if (testAutofill && !routeBlocked()) {
             activeWebView()?.loadDataWithBaseURL(
                 HOME_URL, debugAutofillTestPage(), "text/html", "utf-8",
                 HOME_URL
             )
         }
-        if (testArtifact && !vpnState.blocked) {
+        if (testArtifact && !routeBlocked()) {
             activeWebView()?.loadDataWithBaseURL(
                 HOME_URL, debugArtifactTestPage(), "text/html", "utf-8",
                 HOME_URL
@@ -844,7 +724,10 @@ class MainActivity : AppCompatActivity() {
         webViews.clear()
         mainHandler.removeCallbacksAndMessages(null)
         io.shutdownNow()
-        vpnIo.shutdownNow()
+        proxyIo.shutdownNow()
+        proxyServer?.close()
+        proxyServer = null
+        if (WebProxyOverride.supported()) WebProxyOverride.clear {}
         super.onDestroy()
     }
 
@@ -887,7 +770,7 @@ class MainActivity : AppCompatActivity() {
      * Setelan (ikon+label, badge jumlah akun di Akun). Chat
      * layar penuh: header akun aktif + chip rute yang SELALU
      * kelihatan di atas halaman, WebView memenuhi sisa layar.
-     * Tab lain layar penuh sendiri; WebView/sesi/VPN tidak
+     * Tab lain layar penuh sendiri; WebView/sesi/proxy tidak
      * pernah dibangun ulang hanya karena pindah tab.
      */
     private fun buildUi() {
@@ -1081,62 +964,44 @@ class MainActivity : AppCompatActivity() {
         val eff = currentEffectiveIsolation()
         val zone = eff.timeZone ?: s("zona sistem", "system zone")
         val lang = eff.language ?: s("bahasa sistem", "system language")
-        val state = vpnState
+        val state = route
+        val hasProxy = activeAccount()?.proxy != null
         val (text, bg, fg) = when {
-            ipVerifiedOk(state, lastDirectIp) -> Triple(
+            !hasProxy -> Triple(
+                s("● $zone · $lang · tanpa proxy", "● $zone · $lang · no proxy"),
+                fillControl, inkSecondary
+            )
+            proxyVerifiedOk() -> Triple(
                 s(
-                    "● $zone · $lang · IP terverifikasi OK",
-                    "● $zone · $lang · IP verified OK"
+                    "● $zone · $lang · proxy ${state.exitIp ?: "OK"}",
+                    "● $zone · $lang · proxy ${state.exitIp ?: "OK"}"
                 ),
                 Color.argb(38, 52, 199, 89),
-                if (night) Color.parseColor("#30d158")
-                else Color.parseColor("#1a7f37")
+                if (night) Color.parseColor("#30d158") else Color.parseColor("#1a7f37")
             )
-            state.status == VpnStatus.CONNECTED -> Triple(
-                s(
-                    "● $zone · $lang · VPN terhubung, IP belum " +
-                        "terbukti berganti",
-                    "● $zone · $lang · VPN connected, IP change " +
-                        "not proven yet"
-                ),
+            state.status == ProxyStatus.CONNECTING -> Triple(
+                s("● $zone · $lang · proxy memeriksa… (diblokir)",
+                    "● $zone · $lang · proxy checking… (blocked)"),
                 Color.argb(38, 255, 149, 0),
-                if (night) Color.parseColor("#ff9f0a")
-                else Color.parseColor("#9a6200")
+                if (night) Color.parseColor("#ff9f0a") else Color.parseColor("#9a6200")
             )
-            state.status == VpnStatus.CONNECTING -> Triple(
-                s(
-                    "● $zone · $lang · VPN menyambung… diblokir " +
-                        "(fail-closed)",
-                    "● $zone · $lang · VPN connecting… blocked " +
-                        "(fail-closed)"
-                ),
-                Color.argb(38, 255, 149, 0),
-                if (night) Color.parseColor("#ff9f0a")
-                else Color.parseColor("#9a6200")
-            )
-            state.status == VpnStatus.FAILED -> Triple(
-                s(
-                    "● $zone · $lang · VPN gagal — trafik diblokir",
-                    "● $zone · $lang · VPN failed — traffic blocked"
-                ),
-                Color.argb(38, 255, 59, 48),
-                danger
+            state.status == ProxyStatus.FAILED -> Triple(
+                s("● $zone · $lang · proxy gagal — diblokir",
+                    "● $zone · $lang · proxy failed — blocked"),
+                Color.argb(38, 255, 59, 48), danger
             )
             else -> Triple(
-                s(
-                    "● $zone · $lang · VPN mati — IP asli",
-                    "● $zone · $lang · VPN off — real IP"
-                ),
-                fillControl,
-                inkSecondary
+                s("● $zone · $lang · proxy aktif", "● $zone · $lang · proxy active"),
+                Color.argb(38, 52, 199, 89),
+                if (night) Color.parseColor("#30d158") else Color.parseColor("#1a7f37")
             )
         }
         chip.text = text
         chip.background = roundedBg(bg, 980)
         chip.setTextColor(fg)
         chip.contentDescription = s(
-            "Rute internet: $text. Ketuk untuk membuka Privasi.",
-            "Internet route: $text. Tap to open Privacy."
+            "Proxy akun: $text. Ketuk untuk membuka Privasi.",
+            "Account proxy: $text. Tap to open Privacy."
         )
     }
 
@@ -1190,7 +1055,7 @@ class MainActivity : AppCompatActivity() {
             "‹",
             s("Kembali ke halaman sebelumnya", "Back to the previous page")
         ) {
-            if (!vpnState.blocked) {
+            if (!routeBlocked()) {
                 activeWebView()?.let { if (it.canGoBack()) it.goBack() }
             }
         })
@@ -1198,7 +1063,7 @@ class MainActivity : AppCompatActivity() {
             "›",
             s("Maju ke halaman berikutnya", "Forward to the next page")
         ) {
-            if (!vpnState.blocked) {
+            if (!routeBlocked()) {
                 activeWebView()?.let {
                     if (it.canGoForward()) it.goForward()
                 }
@@ -1207,12 +1072,12 @@ class MainActivity : AppCompatActivity() {
         header.addView(navButton(
             "⟳", s("Muat ulang halaman", "Reload the page")
         ) {
-            if (!vpnState.blocked) activeWebView()?.reload()
+            if (!routeBlocked()) activeWebView()?.reload()
         })
         header.addView(navButton(
             "⌂", s("Ke beranda Muse", "Go to the Muse home page")
         ) {
-            if (!vpnState.blocked) activeWebView()?.loadUrl(HOME_URL)
+            if (!routeBlocked()) activeWebView()?.loadUrl(HOME_URL)
         })
         // Lonceng decision inbox: angka = akun yang menunggu
         // keputusanmu. Ketuk membuka Akun tersaring keputusan;
@@ -1269,21 +1134,11 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(routeChip)
 
-        // Coba lagi hanya tampil saat VPN gagal: satu baris penuh.
+        // Coba lagi hanya tampil saat proxy gagal: satu baris penuh.
         retryButton = smallButton(
-            s("Coba lagi sambungkan VPN", "Try connecting the VPN again")
+            s("Coba lagi verifikasi proxy", "Retry the proxy check")
         ) {
-            val selected = profiles.firstOrNull {
-                it.id == store.selectedProfileId
-            }
-            if (selected != null) requestConnect(selected) else toast(
-                s(
-                    "Belum ada profil VPN. Buka tab Privasi, lalu " +
-                        "Impor file .conf.",
-                    "No VPN profile yet. Open the Privacy tab, " +
-                        "then Import .conf file."
-                )
-            )
+            applyActiveRoute(true)
         }.apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
@@ -1342,7 +1197,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         blockedTitle = label(
-            s("Menyambung VPN…", "Connecting VPN…"), 22f, bold = true
+            s("Memeriksa proxy…", "Checking proxy…"), 22f, bold = true
         ).apply { gravity = Gravity.CENTER }
         blockedMessage = label("", 15f, color = inkSecondary).apply {
             gravity = Gravity.CENTER
@@ -1357,17 +1212,7 @@ class MainActivity : AppCompatActivity() {
         overlayButtons.addView(smallButton(
             s("Coba lagi", "Try again")
         ) {
-            val selected = profiles.firstOrNull {
-                it.id == store.selectedProfileId
-            }
-            if (selected != null) requestConnect(selected) else toast(
-                s(
-                    "Belum ada profil VPN. Buka tab Privasi, lalu " +
-                        "Impor file .conf.",
-                    "No VPN profile yet. Open the Privacy tab, " +
-                        "then Import .conf file."
-                )
-            )
+            applyActiveRoute(true)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1375,13 +1220,13 @@ class MainActivity : AppCompatActivity() {
             )
         })
         overlayButtons.addView(smallButton(
-            s("Matikan VPN", "Turn VPN off")
+            s("Hapus proxy akun ini", "Clear this account's proxy")
         ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(10) }
-            setOnClickListener { onToggleOff() }
+            setOnClickListener { clearActiveProxy() }
         })
         blockedContent.addView(overlayButtons)
         webContainer.addView(blockedOverlay)
@@ -1527,7 +1372,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Layar Privasi: kartu rute, switch VPN + impor/kelola
+     * Layar Privasi: kartu rute, switch proxy + impor/kelola
      * profil, fail-closed, ringkasan akun/RAM, unduhan
      * terakhir, isolasi + tes kebocoran.
      */
@@ -1552,7 +1397,7 @@ class MainActivity : AppCompatActivity() {
         }
         routeCard?.addView(routeCardTitle)
         statusText = label(
-            s("VPN mati", "VPN off"), 16f, bold = true
+            s("proxy mati", "proxy off"), 16f, bold = true
         ).apply {
             isSingleLine = false
             maxLines = 3
@@ -1576,46 +1421,23 @@ class MainActivity : AppCompatActivity() {
         routeCard?.addView(ipText)
         content.addView(routeCard)
 
-        vpnSwitch = SwitchCompat(this).apply {
-            setText(R.string.vpn_label)
-            textSize = 16f
-            setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-            minHeight = dp(52)
-            setPadding(dp(12), 0, dp(12), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) }
-            contentDescription = s(
-                "Saklar VPN. Nyalakan untuk memakai VPN, matikan " +
-                    "untuk koneksi biasa.",
-                "VPN switch. Turn on to use the VPN, off for a " +
-                    "normal connection."
-            )
-            setOnCheckedChangeListener { _, checked ->
-                if (checked == vpnState.vpnDesired) {
-                    return@setOnCheckedChangeListener
-                }
-                if (checked) onToggleOn() else onToggleOff()
-            }
-        }
-        content.addView(vpnSwitch)
+        content.addView(sectionTitle(s("Proxy akun ini", "This account's proxy")))
         content.addView(menuRow(
-            s("Impor file .conf", "Import .conf file")
-        ) { importLauncher.launch(arrayOf("*/*")) })
-        manageProfilesButton = menuRow("") { manageProfilesDialog() }
-        content.addView(manageProfilesButton)
+            s("Atur proxy akun ini…", "Set this account's proxy…")
+        ) { proxyDialog() })
+        content.addView(menuRow(
+            s("Hapus proxy akun ini", "Clear this account's proxy")
+        ) { clearActiveProxy() })
         content.addView(
             label(
                 s(
-                    "Android hanya mengizinkan satu VPN aktif; VPN " +
-                        "ini menggantikan VPN aplikasi lain selama " +
-                        "menyala, dan hanya trafik Muse Deck yang " +
-                        "masuk tunnel.",
-                    "Android allows only one active VPN; this VPN " +
-                        "replaces another app's VPN while on, and " +
-                        "only Muse Deck traffic enters the tunnel."
+                    "Tiap akun bisa punya proxy HTTP/SOCKS5 sendiri. " +
+                        "Hanya akun aktif yang disimpan hidup saat ber-proxy; " +
+                        "akun lain ditutup dan dimuat ulang saat kembali.",
+                    "Each account can have its own HTTP/SOCKS5 proxy. While " +
+                        "a proxy is set only the active account's page is " +
+                        "kept alive; other accounts are closed and " +
+                        "reloaded when you return."
                 ),
                 12f, color = inkSecondary
             ).apply { setPadding(dp(4), dp(10), dp(4), 0) }
@@ -1623,7 +1445,7 @@ class MainActivity : AppCompatActivity() {
 
         // Fail-closed: selalu nyala dan TIDAK bisa dimatikan.
         // Toggle-nya dikunci supaya tidak ada jalan diam-diam
-        // membocorkan IP asli saat VPN diinginkan tapi belum
+        // membocorkan IP asli saat proxy diinginkan tapi belum
         // terbukti tersambung.
         content.addView(sectionTitle("Fail-closed"))
         val failClosedSwitch = SwitchCompat(this).apply {
@@ -1639,26 +1461,25 @@ class MainActivity : AppCompatActivity() {
             isChecked = true
             isEnabled = false
             contentDescription = s(
-                "Fail-closed selalu nyala dan tidak bisa " +
-                    "dimatikan: selama VPN diinginkan tapi IP " +
-                    "belum terbukti berganti, halaman akun " +
-                    "diblokir supaya IP asli tidak bocor.",
-                "Fail-closed is always on and cannot be turned " +
-                    "off: while the VPN is wanted but the IP " +
-                    "change is not proven, account pages stay " +
-                    "blocked so your real IP cannot leak."
+                "Fail-closed selalu nyala: selama proxy akun " +
+                    "belum terbukti mengganti IP, halaman akun " +
+                    "itu diblokir supaya IP asli tidak bocor.",
+                "Fail-closed is always on: until the account's " +
+                    "proxy is proven to change the IP, that " +
+                    "account's page stays blocked so your real " +
+                    "IP cannot leak."
             )
         }
         content.addView(failClosedSwitch)
         content.addView(
             label(
                 s(
-                    "Selama VPN menyambung/gagal, halaman akun " +
-                        "diblokir — tidak pernah diam-diam jatuh " +
+                    "Selama proxy memeriksa/gagal, halaman akun " +
+                        "itu diblokir — tidak pernah diam-diam jatuh " +
                         "ke IP asli. Ini tidak bisa dimatikan.",
-                    "While the VPN is connecting or has failed, " +
-                        "account pages stay blocked — never a " +
-                        "silent fallback to your real IP. This " +
+                    "While a proxy is checking or has failed, " +
+                        "that account's page stays blocked — never " +
+                        "a silent fallback to your real IP. This " +
                         "cannot be turned off."
                 ),
                 13f, color = inkSecondary
@@ -1708,39 +1529,30 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPrivacy() {
         val cardView = routeCard ?: return
         val eff = currentEffectiveIsolation()
-        val state = vpnState
-        val code = countryCodeForRoute(eff.timeZone, eff.language)
-        val verified = ipVerifiedOk(state, lastDirectIp)
+        val state = route
+        val active = activeAccount()
+        val proxy = active?.proxy
         val (bg, title) = when {
-            verified -> Color.argb(38, 52, 199, 89) to s(
-                "${code ?: "VPN"} · VPN on — IP terverifikasi",
-                "${code ?: "VPN"} · VPN on — IP verified"
+            proxy == null -> fillControl to s("Tanpa proxy — IP asli", "No proxy — real IP")
+            proxyVerifiedOk() -> Color.argb(38, 52, 199, 89) to s(
+                "${ProxyRules.label(proxy)} · proxy OK — ${state.exitIp ?: ""}",
+                "${ProxyRules.label(proxy)} · proxy OK — ${state.exitIp ?: ""}"
             )
-            state.status == VpnStatus.CONNECTED ->
-                Color.argb(38, 255, 149, 0) to s(
-                    "${code ?: "VPN"} · VPN on — IP belum terbukti",
-                    "${code ?: "VPN"} · VPN on — IP not proven yet"
-                )
-            state.status == VpnStatus.CONNECTING ->
-                Color.argb(38, 255, 149, 0) to s(
-                    "Menyambung VPN… (fail-closed)",
-                    "Connecting VPN… (fail-closed)"
-                )
-            state.status == VpnStatus.FAILED ->
-                Color.argb(38, 255, 59, 48) to s(
-                    "VPN gagal — trafik diblokir",
-                    "VPN failed — traffic blocked"
-                )
-            else -> fillControl to s(
-                "VPN mati — IP asli",
-                "VPN off — real IP"
+            state.status == ProxyStatus.CONNECTING -> Color.argb(38, 255, 149, 0) to s(
+                "${ProxyRules.label(proxy)} · memeriksa proxy… (fail-closed)",
+                "${ProxyRules.label(proxy)} · checking proxy… (fail-closed)"
+            )
+            state.status == ProxyStatus.FAILED -> Color.argb(38, 255, 59, 48) to s(
+                "${ProxyRules.label(proxy)} · proxy gagal — trafik diblokir",
+                "${ProxyRules.label(proxy)} · proxy failed — traffic blocked"
+            )
+            else -> Color.argb(38, 255, 149, 0) to s(
+                "${ProxyRules.label(proxy)} · proxy aktif",
+                "${ProxyRules.label(proxy)} · proxy active"
             )
         }
         cardView.background = roundedBg(bg, 18)
         routeCardTitle?.text = title
-        val selected = profiles.firstOrNull {
-            it.id == store.selectedProfileId
-        }
         routeCardDetail?.text = buildString {
             append(
                 s("Timezone halaman: ", "Page timezone: ") +
@@ -1753,18 +1565,16 @@ class MainActivity : AppCompatActivity() {
             )
             append("\n")
             append(
-                s("Rute: ", "Route: ") + when {
-                    state.profileName != null -> state.profileName
-                    selected != null -> selected.name
-                    else -> s("belum ada profil", "no profile yet")
-                }
+                s("Akun aktif: ", "Active account: ") +
+                    (active?.name ?: "—")
             )
-            if (verified) {
+            if (proxy != null) {
                 append("\n")
-                append(s(
-                    "IP terverifikasi berganti dari IP asli.",
-                    "IP verified changed from your real IP."
-                ))
+                append("Proxy: " + ProxyRules.label(proxy))
+            }
+            if (proxy != null && state.message.isNotBlank()) {
+                append("\n")
+                append(state.message)
             }
         }
         val awake = accounts.count { !it.sleeping }
@@ -1800,7 +1610,6 @@ class MainActivity : AppCompatActivity() {
                 last.atMs, System.currentTimeMillis(), uiLang
             )
         }
-        updateManageProfilesLabel()
     }
 
     /** Layar Setelan: semua pengaturan lama, teks utuh. */
@@ -1811,7 +1620,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(pageTitle(s("Setelan", "Settings")))
         val rows: List<Pair<String, () -> Unit>> = listOf(
-            s("Jalur internet / VPN", "Internet route / VPN") to {
+            s("Proxy akun", "Account proxy") to {
                 showTab(DeckTab.PRIVACY)
             },
             s("Privasi", "Privacy") to { privacyDialog() },
@@ -1843,23 +1652,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(canvas)
             isFillViewport = true
             addView(content)
-        }
-    }
-
-    private fun updateManageProfilesLabel() {
-        if (!::manageProfilesButton.isInitialized) return
-        val selectedProfile =
-            profiles.firstOrNull { it.id == store.selectedProfileId }
-        manageProfilesButton.text = if (selectedProfile != null) {
-            s(
-                "Kelola profil VPN (terpilih: ${selectedProfile.name})",
-                "Manage VPN profiles (selected: ${selectedProfile.name})"
-            )
-        } else {
-            s(
-                "Kelola profil VPN (belum ada profil)",
-                "Manage VPN profiles (no profile yet)"
-            )
         }
     }
 
@@ -2858,7 +2650,7 @@ class MainActivity : AppCompatActivity() {
                             store.activeAccountId = next.id
                             touchAccount(next.id, null)
                             showAccount(
-                                next.id, loadHome = !vpnState.blocked
+                                next.id, loadHome = !routeBlocked()
                             )
                         } else {
                             showAccount(active.id, loadHome = false)
@@ -2938,7 +2730,7 @@ class MainActivity : AppCompatActivity() {
                     sleepingPlaceholder != null
                 ) {
                     showAccount(
-                        active.id, loadHome = !vpnState.blocked
+                        active.id, loadHome = !routeBlocked()
                     )
                 }
                 if (woken > 0) {
@@ -2966,12 +2758,12 @@ class MainActivity : AppCompatActivity() {
      * Probe berkala halaman akun bangun (round-robin maks 8 per
      * putaran supaya 50 akun bangun tidak menembak JS serentak).
      * Hanya saat aplikasi di depan + tidak fail-closed: halaman
-     * yang diblokir VPN tidak boleh dibaca/diklaim apa-apa.
+     * yang diblokir proxy tidak boleh dibaca/diklaim apa-apa.
      */
     private val agentProbeRunnable = object : Runnable {
         override fun run() {
             if (!mainUiStarted) return
-            if (activityResumed && !vpnState.blocked) {
+            if (activityResumed && !routeBlocked()) {
                 val awake = accounts.filter {
                     !it.sleeping && webViews[it.id] != null
                 }
@@ -2999,7 +2791,7 @@ class MainActivity : AppCompatActivity() {
      * pernah keluar dari halaman.
      */
     private fun probeAgentStatus(web: WebView, accountId: String) {
-        if (vpnState.blocked) return
+        if (routeBlocked()) return
         val host = web.url?.let { Uri.parse(it).host } ?: return
         if (!isInAppHost(host)) return
         val script = """
@@ -3135,7 +2927,7 @@ class MainActivity : AppCompatActivity() {
         touchAccount(id, null)
         store.activeAccountId = id
         renderAccounts()
-        showAccount(id, loadHome = !vpnState.blocked)
+        showAccount(id, loadHome = true)
         activeWebView()?.let { maybeAutofillEmail(it, id) }
     }
 
@@ -3170,13 +2962,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
         blockedOverlay.bringToFront()
-        if (loadHome && !testNoHome && web.url == null) web.loadUrl(HOME_URL)
+        // Rute akun aktif diterapkan dulu (verifikasi exit IP untuk akun
+        // ber-proxy; halaman dimuat setelah rute terbukti).
+        applyActiveRoute(loadHome)
     }
 
     /**
      * Tidurkan akun: WebView dimatikan (RAM bebas), sesi/cookie profil
      * tetap tersimpan sehingga bangun tidak perlu login ulang selama
-     * sesi server masih valid. VPN global + isolasi tidak berubah.
+     * sesi server masih valid. proxy global + isolasi tidak berubah.
      */
     /**
      * Inti tidur tanpa toast/render/pindah akun (dipakai tidur
@@ -3221,7 +3015,7 @@ class MainActivity : AppCompatActivity() {
                 store.activeAccountId = next.id
                 touchAccount(next.id, null)
                 renderAccounts()
-                showAccount(next.id, loadHome = !vpnState.blocked)
+                showAccount(next.id, loadHome = !routeBlocked())
             } else {
                 renderAccounts()
                 showAccount(account.id, loadHome = false)
@@ -3234,7 +3028,7 @@ class MainActivity : AppCompatActivity() {
     /**
      * Inti bangun tanpa pindah akun aktif (dipakai bangun
      * massal): WebView dibuat + beranda dimuat bila tidak
-     * fail-closed, supaya radar/sesi bisa terbaca. Saat VPN
+     * fail-closed, supaya radar/sesi bisa terbaca. Saat proxy
      * memblokir, halaman tidak dimuat sama sekali.
      */
     private fun wakeAccountInternal(account: Account): Boolean {
@@ -3250,7 +3044,7 @@ class MainActivity : AppCompatActivity() {
         val web = webViews.getOrPut(account.id) {
             createWebView(account.id)
         }
-        if (!vpnState.blocked && !testNoHome && web.url == null) {
+        if (!routeBlocked() && !testNoHome && web.url == null) {
             web.loadUrl(HOME_URL)
         }
         return true
@@ -3279,7 +3073,7 @@ class MainActivity : AppCompatActivity() {
         store.activeAccountId = account.id
         touchAccount(account.id, null)
         renderAccounts()
-        showAccount(account.id, loadHome = !vpnState.blocked)
+        showAccount(account.id, loadHome = !routeBlocked())
         toast(
             s(
                 "Akun ${account.name} dibangunkan.",
@@ -3478,7 +3272,7 @@ class MainActivity : AppCompatActivity() {
      * jadi probe diulang beberapa kali dengan jeda.
      */
     private fun probeSessionStatus(web: WebView, accountId: String) {
-        if (vpnState.blocked) return
+        if (routeBlocked()) return
         val host = web.url?.let { Uri.parse(it).host } ?: return
         if (!isInAppHost(host)) return
         val script = """
@@ -3602,11 +3396,11 @@ class MainActivity : AppCompatActivity() {
             url.startsWith("data:") ->
                 startDataDownload(url, suggested, null, share)
             url.startsWith("http://") || url.startsWith("https://") -> {
-                if (vpnState.blocked) {
+                if (routeBlocked()) {
                     toast(s(
-                        "Download ditahan: VPN belum terbukti " +
+                        "Download ditahan: proxy belum terbukti " +
                             "tersambung (fail-closed).",
-                        "Download held: the VPN is not proven " +
+                        "Download held: the proxy is not proven " +
                             "connected yet (fail-closed)."
                     ))
                     return
@@ -3728,18 +3522,11 @@ class MainActivity : AppCompatActivity() {
     // ---------------- Privacy isolation + tes kebocoran ----------------
 
     private fun currentEffectiveIsolation(): EffectiveIsolation {
-        // Hanya profil TERPILIH. Profil lain yang kebetulan ada di
-        // daftar tidak boleh menentukan timezone sesudah profil
-        // terpilih dihapus (netral UTC/en-US sampai user memilih).
-        val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
+        // Auto mengikuti hostname proxy akun aktif; tanpa proxy atau
+        // lokasi tak terdeteksi -> pasangan netral UTC/en-US.
         return effectiveIsolation(
             store.isolation,
-            vpnDesired = vpnState.vpnDesired,
-            // Selalu profil TERPILIH, bukan nama profil koneksi
-            // terakhir: sesudah ganti profil (VPN mati sekalipun)
-            // timezone lama tidak boleh nyangkut.
-            profileName = selected?.name,
-            endpoint = selected?.endpoint
+            activeAccount()?.proxy?.host
         )
     }
 
@@ -3771,7 +3558,7 @@ class MainActivity : AppCompatActivity() {
         // akun lain yang sudah terbuka tidak boleh tetap melaporkan
         // timezone profil sebelumnya (bug desktop v0.3.6). Script
         // yang sama tidak di-reload (draft ketikan tidak dibuang).
-        if (reload && !vpnState.blocked) {
+        if (reload && !routeBlocked()) {
             for (web in stale) if (web.url != null) web.reload()
         }
     }
@@ -3852,12 +3639,12 @@ class MainActivity : AppCompatActivity() {
         choiceDialog(
             title = s("Privasi / isolasi", "Privacy / isolation"),
             message = s(
-                "Timezone/bahasa halaman mengikuti profil VPN (Auto). " +
+                "Timezone/bahasa halaman mengikuti profil proxy (Auto). " +
                     "Ini yang dilihat website, terpisah dari bahasa tampilan " +
                     "aplikasi (tab Setelan, lalu Bahasa). Timezone tersimpan di akun " +
                     "Muse diubah di settings akun. Mikrofon/kamera hanya " +
                     "setelah dialog izin per akun; WebRTC tetap diblokir.",
-                "Page timezone/language follow the VPN profile (Auto). " +
+                "Page timezone/language follow the proxy profile (Auto). " +
                     "This is what websites see, separate from the app display " +
                     "language (Settings tab, then Language). The timezone saved in your " +
                     "Muse account is changed in account settings. " +
@@ -4010,8 +3797,8 @@ class MainActivity : AppCompatActivity() {
     private fun isolationModeDialog(isTimezone: Boolean) {
         val labels = arrayOf(
             s(
-                "Auto — ikuti profil VPN (tidak pernah nilai asli HP)",
-                "Auto — follow the VPN profile (never real phone values)"
+                "Auto — ikuti profil proxy (tidak pernah nilai asli HP)",
+                "Auto — follow the proxy profile (never real phone values)"
             ),
             s("Custom — pilih sendiri", "Custom — choose yourself"),
             s(
@@ -4078,41 +3865,44 @@ class MainActivity : AppCompatActivity() {
 
     private fun leakTestDialog() {
         val eff = currentEffectiveIsolation()
-        val state = vpnState
+        val state = route
         val dialog = AlertDialog.Builder(this)
             .setTitle(s("Tes kebocoran", "Leak test"))
             .setMessage(s("Memeriksa…", "Checking…"))
             .setPositiveButton(s("Tutup", "Close"), null)
             .show()
         val statusLabel = statusText.text.toString()
-        vpnIo.execute {
-            val ip = IpProbe.fetchPublicIp()
+        proxyIo.execute {
+            val port = proxyPort()
+            val ip = IpProbe.fetchPublicIp(
+                proxy = if (port > 0) loopbackProxy(port) else null
+            )
             val verdict = when {
                 // Keadaan berubah selagi probe antre/berjalan: hasil
                 // campuran dua keadaan tidak boleh jadi vonis.
-                vpnState.status != state.status ||
-                    vpnState.generation != state.generation ->
-                    s("Keadaan VPN berubah selagi memeriksa. Jalankan tes lagi.",
-                        "The VPN state changed while checking. Run the test again.")
-                state.status == VpnStatus.CONNECTED && ip != null &&
+                route.status != state.status ||
+                    route.generation != state.generation ->
+                    s("Keadaan proxy berubah selagi memeriksa. Jalankan tes lagi.",
+                        "The proxy state changed while checking. Run the test again.")
+                state.status == ProxyStatus.CONNECTED && ip != null &&
                     lastDirectIp != null && ip == lastDirectIp ->
-                    s("⚠ IP sama dengan IP asli padahal VPN terhubung!",
-                        "⚠ IP is the same as your real IP even though the VPN is connected!")
-                state.status == VpnStatus.CONNECTED && ip == null ->
+                    s("⚠ IP sama dengan IP asli padahal proxy terhubung!",
+                        "⚠ IP is the same as your real IP even though the proxy is connected!")
+                state.status == ProxyStatus.CONNECTED && ip == null ->
                     s("IP publik tidak terdeteksi, jadi jalur keluar belum terbukti.",
                         "The public IP could not be detected, so the exit route is not proven.")
-                state.status == VpnStatus.CONNECTED &&
+                state.status == ProxyStatus.CONNECTED &&
                     !ipChangeProven(lastDirectIp, ip) ->
                     s("IP terlihat, tapi perubahan dari IP asli belum terbukti (keluarga IP berbeda/baseline tidak ada).",
                         "An IP is visible, but a change from the real IP is not proven (different IP family or no baseline).")
-                state.status == VpnStatus.CONNECTED ->
-                    s("✓ IP keluar lewat VPN, timezone/bahasa halaman mengikuti profil.",
-                        "✓ IP exits via the VPN, page timezone/language follow the profile.")
+                state.status == ProxyStatus.CONNECTED ->
+                    s("✓ IP keluar lewat proxy, timezone/bahasa halaman mengikuti profil.",
+                        "✓ IP exits via the proxy, page timezone/language follow the profile.")
                 state.blocked ->
                     s("✓ Trafik akun diblokir (fail-closed), tidak ada yang bocor.",
                         "✓ Account traffic is blocked (fail-closed), nothing leaks.")
-                else -> s("VPN mati: website melihat IP asli HP.",
-                        "VPN off: websites see the phone's real IP.")
+                else -> s("proxy mati: website melihat IP asli HP.",
+                        "proxy off: websites see the phone's real IP.")
             }
             val text = buildString {
                 appendLine(s("Status: $statusLabel", "Status: $statusLabel"))
@@ -4153,7 +3943,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Ganti bahasa tampilan langsung tanpa restart: UI dibangun ulang,
-     * WebView/sesi akun dan keadaan VPN tetap hidup. Bahasa halaman
+     * WebView/sesi akun dan keadaan proxy tetap hidup. Bahasa halaman
      * privacy isolation tidak disentuh.
      */
     private fun setUiLanguage(language: UiLanguage) {
@@ -4171,7 +3961,7 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * Rebuild the shell (language or dark/light change) while the
-     * account WebViews, sessions, and VPN state stay alive.
+     * account WebViews, sessions, and proxy state stay alive.
      * Without this, toggling the system theme left dark canvas
      * with light-mode text (unreadable account rows).
      */
@@ -4215,7 +4005,7 @@ class MainActivity : AppCompatActivity() {
         lastNightMode = nowNight
         // Font besar / kepadatan layar berubah: teks yang sudah
         // dibangun tidak ikut membesar sendiri. Bangun ulang shell
-        // (WebView/sesi/VPN tetap hidup) alih-alih Activity recreate
+        // (WebView/sesi/proxy tetap hidup) alih-alih Activity recreate
         // yang membuang halaman akun.
         val fontChanged = lastFontScale != null &&
             lastFontScale != newConfig.fontScale
@@ -4353,7 +4143,7 @@ class MainActivity : AppCompatActivity() {
     /**
      * Tour pertama: UI utama dibangun dulu, lalu kartu tour
      * melayang di bawah dan menunjuk elemen NYATA (chip rute,
-     * layar Akun, + Tambah akun, chip keputusan, switch VPN
+     * layar Akun, + Tambah akun, chip keputusan, switch proxy
      * di Privasi, Setelan). Tab berpindah mengikuti langkah.
      * Lewati selalu ada.
      */
@@ -4410,14 +4200,14 @@ class MainActivity : AppCompatActivity() {
                     "jumlah akunmu. Di atas chat selalu ada chip " +
                     "rute (yang dilingkari biru): timezone, " +
                     "bahasa halaman, dan bukti IP. Hijau hanya " +
-                    "bila IP terbukti berganti lewat VPN.",
+                    "bila IP terbukti berganti lewat proxy.",
                 "The ☰ menu is replaced by a bottom bar: Chat, " +
                     "Accounts, Files, Privacy, Settings — the " +
                     "badge on Accounts shows how many accounts " +
                     "you have. Above the chat there is always a " +
                     "route chip (circled in blue): timezone, " +
                     "page language, and IP proof. Green only " +
-                    "when the IP is proven changed via the VPN."
+                    "when the IP is proven changed via the proxy."
             )
         ),
         TourStep(
@@ -4449,13 +4239,13 @@ class MainActivity : AppCompatActivity() {
         TourStep(
             s("Privasi + File + Setelan", "Privacy + Files + Settings"),
             s(
-                "Tab Privasi berisi kartu rute, switch VPN, " +
+                "Tab Privasi berisi kartu rute, switch proxy, " +
                     "impor .conf, fail-closed yang selalu nyala, " +
                     "ringkasan akun/RAM, dan unduhan terakhir. " +
                     "Tab File berisi daftar unduhan. Tab Setelan " +
                     "berisi semua pengaturan lama, termasuk " +
                     "Ulangi tour. Tour ini tidak tampil lagi.",
-                "The Privacy tab holds the route card, VPN " +
+                "The Privacy tab holds the route card, proxy " +
                     "switch, .conf import, always-on fail-closed, " +
                     "account/RAM summary, and the last download. " +
                     "The Files tab holds your downloads. The " +
@@ -4557,22 +4347,22 @@ class MainActivity : AppCompatActivity() {
             )
         ),
         TourStep(
-            s("5. Privasi + switch VPN", "5. Privacy + the VPN switch"),
+            s("5. Privasi + switch proxy", "5. Privacy + the proxy switch"),
             s(
                 "Tab Privasi berisi kartu rute, status, IP, dan " +
-                    "switch VPN yang dilingkari biru. VPN tidak " +
+                    "switch proxy yang dilingkari biru. proxy tidak " +
                     "wajib. Kalau mau memakai: ketuk \"Impor " +
                     "file .conf\", pilih file .conf dari penyedia " +
-                    "VPN-mu, lalu nyalakan switch VPN. Selama VPN " +
+                    "proxy-mu, lalu nyalakan switch proxy. Selama proxy " +
                     "menyambung atau gagal, halaman diblokir " +
                     "supaya IP aslimu tidak bocor (fail-closed " +
                     "selalu nyala).",
                 "The Privacy tab holds the route card, status, " +
-                    "IP, and the blue-circled VPN switch. The VPN " +
+                    "IP, and the blue-circled proxy switch. The proxy " +
                     "is optional. To use it: tap \"Import .conf " +
-                    "file\", pick the .conf file from your VPN " +
-                    "provider, then turn the VPN switch on. While " +
-                    "the VPN is connecting or has failed, pages " +
+                    "file\", pick the .conf file from your proxy " +
+                    "provider, then turn the proxy switch on. While " +
+                    "the proxy is connecting or has failed, pages " +
                     "are blocked so your real IP cannot leak " +
                     "(fail-closed is always on)."
             )
@@ -4795,7 +4585,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 4 -> {
                     showTab(DeckTab.PRIVACY)
-                    highlightTourTarget(vpnSwitch)
+                    routeChip?.let { highlightTourTarget(it) }
                 }
                 else -> {
                     showTab(DeckTab.SETTINGS)
@@ -4902,10 +4692,10 @@ class MainActivity : AppCompatActivity() {
             view: WebView?,
             request: WebResourceRequest?
         ): WebResourceResponse? {
-            // Fail-closed lapis kedua: selama VPN menyambung/gagal, tidak ada
+            // Fail-closed lapis kedua: selama proxy menyambung/gagal, tidak ada
             // satu pun muatan (halaman, fetch, websocket upgrade HTTP) yang
             // boleh keluar dengan IP asli.
-            if (vpnState.blocked) {
+            if (routeBlocked()) {
                 return WebResourceResponse(
                     "text/plain", "utf-8", ByteArrayInputStream(ByteArray(0))
                 )
@@ -4913,7 +4703,7 @@ class MainActivity : AppCompatActivity() {
             // Hanya emulator CI (debug): file unduhan artifact-like
             // lokal dengan Content-Disposition attachment supaya
             // DownloadListener sungguhan terpicu. Fail-closed di atas
-            // tetap menang saat VPN memblokir.
+            // tetap menang saat proxy memblokir.
             if (testArtifact && request?.url?.host == "muse.ai" &&
                 request.url.path == "/artifact-download.txt"
             ) {
@@ -4989,14 +4779,14 @@ class MainActivity : AppCompatActivity() {
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
-            if (vpnState.blocked) {
+            if (routeBlocked()) {
                 // Fail-closed: popup kosong yang tidak bisa dimuat
                 // hanya membingungkan; tolak dan jelaskan.
                 toast(
                     s(
-                        "Popup ditahan: VPN belum terbukti tersambung " +
+                        "Popup ditahan: proxy belum terbukti tersambung " +
                             "(fail-closed).",
-                        "Popup held: the VPN is not proven connected " +
+                        "Popup held: the proxy is not proven connected " +
                             "yet (fail-closed)."
                     )
                 )
@@ -5036,7 +4826,7 @@ class MainActivity : AppCompatActivity() {
             // host login/Muse untuk akun yang sedang aktif. Popup
             // tautan luar yang ditutup tidak boleh membuang draft
             // ketikan di halaman akun.
-            if (!vpnState.blocked && owner != null &&
+            if (!routeBlocked() && owner != null &&
                 owner == activeAccountId && isInAppHost(lastHost)
             ) {
                 activeWebView()?.reload()
@@ -5113,7 +4903,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 val result = message.removePrefix("MUSEDECK_TEST ") +
                     if (testArtifact) {
-                        " route=" + vpnState.status.name.lowercase()
+                        " route=" + route.status.name.lowercase()
                     } else {
                         ""
                     }
@@ -5520,13 +5310,13 @@ class MainActivity : AppCompatActivity() {
                 url.startsWith("data:") ->
                     startDataDownload(url, suggested, mimetype)
                 url.startsWith("http://") || url.startsWith("https://") -> {
-                    if (vpnState.blocked) {
+                    if (routeBlocked()) {
                         // Fail-closed: no traffic while the route is
                         // unproven, downloads included.
                         toast(s(
-                            "Download ditahan: VPN belum terbukti " +
+                            "Download ditahan: proxy belum terbukti " +
                                 "tersambung (fail-closed).",
-                            "Download held: the VPN is not proven " +
+                            "Download held: the proxy is not proven " +
                                 "connected yet (fail-closed)."
                         ))
                         return
@@ -5755,13 +5545,13 @@ class MainActivity : AppCompatActivity() {
                 .setMessage(s(
                     "Tidak bisa mengunduh file: " +
                         (e.message ?: "alasan tidak dikenal") +
-                        ". Periksa koneksi/VPN, lalu coba lagi. " +
+                        ". Periksa koneksi/proxy, lalu coba lagi. " +
                         "Kalau tetap gagal, minta Muse mengirim " +
                         "link download-nya, atau minta file " +
                         "dibagikan ke Google Drive.",
                     "Could not download the file: " +
                         localizeErrorMessage(e.message, uiLang) +
-                        ". Check the connection/VPN, then try " +
+                        ". Check the connection/proxy, then try " +
                         "again. If it keeps failing, ask Muse " +
                         "to send a download link, or to share " +
                         "the file to Google Drive."
@@ -6119,7 +5909,7 @@ class MainActivity : AppCompatActivity() {
         val account = accounts.firstOrNull { it.id == accountId } ?: return
         val host = web.url?.let { Uri.parse(it).host }
         if (!shouldAutofillEmail(
-                host, account.email, account.emailAutofill, vpnState.blocked
+                host, account.email, account.emailAutofill, routeBlocked()
             )
         ) {
             return
@@ -6139,7 +5929,7 @@ class MainActivity : AppCompatActivity() {
                 val currentHost = web.url?.let { Uri.parse(it).host }
                 if (!shouldAutofillEmail(
                         currentHost, current.email, current.emailAutofill,
-                        vpnState.blocked
+                        routeBlocked()
                     )
                 ) {
                     return@postDelayed
@@ -6386,7 +6176,7 @@ class MainActivity : AppCompatActivity() {
             activeAccountId = accounts.first().id
             store.activeAccountId = activeAccountId
             renderAccounts()
-            showAccount(activeAccountId!!, loadHome = !vpnState.blocked)
+            showAccount(activeAccountId!!, loadHome = !routeBlocked())
         } else {
             renderAccounts()
             // Akun aktif yang tidur harus tetap punya placeholder,
@@ -6399,520 +6189,286 @@ class MainActivity : AppCompatActivity() {
         toast(s("Akun dihapus.", "Account deleted."))
     }
 
-    private fun manageProfilesDialog() {
-        if (profiles.isEmpty()) {
-            toast(s("Belum ada profil. Import file .conf dulu.",
-                "No profile yet. Import a .conf file first."))
-            return
-        }
-        // Profil terpilih di atas + bertanda ✓, sisanya urut nama:
-        // daftar rapi dan pilihan aktif langsung kelihatan.
-        val ordered = profiles.sortedWith(
-            compareByDescending<VpnProfile> { it.id == store.selectedProfileId }
-                .thenBy { it.name.lowercase() }
-        )
-        val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
-        choiceDialog(
-            title = s("Profil VPN", "VPN profiles"),
-            message = s(
-                "Terpilih: ${selected?.name ?: "belum ada"}. " +
-                    "Ketuk profil untuk memakai, mengganti nama, atau menghapus.",
-                "Selected: ${selected?.name ?: "none yet"}. " +
-                    "Tap a profile to use, rename, or delete it."
-            ),
-            choices = ordered.map { profile ->
-                val mark = if (profile.id == store.selectedProfileId) "✓ " else ""
-                "$mark${profile.name}  (${profile.endpoint})"
-            },
-            negativeLabel = s("Tutup", "Close")
-        ) { which ->
-            val profile = ordered[which]
-            AlertDialog.Builder(this)
-                .setTitle(profile.name)
-                .setItems(arrayOf(s("Pakai profil ini", "Use this profile"), s("Ganti nama", "Rename"), s("Hapus profil", "Delete profile"))) { _, action ->
-                    when (action) {
-                        0 -> {
-                            store.selectedProfileId = profile.id
-                            updateManageProfilesLabel()
-                            if (vpnState.vpnDesired) requestConnect(profile)
-                            else refreshIsolation(reload = true)
-                        }
-                        1 -> nameInputDialog(s("Ganti nama profil", "Rename profile"), profile.name, s("Simpan", "Save")) { name ->
-                            store.renameProfile(profile.id, name)
-                            profiles = store.loadProfiles()
-                            updateManageProfilesLabel()
-                            refreshIsolation(reload = true)
-                                            }
-                        2 -> confirmDeleteProfile(profile)
-                    }
-                }
-                .setNegativeButton(s("Batal", "Cancel"), null)
-                .show()
-        }
+    // ---------------- Proxy per akun (fail-closed) ----------------
+
+    private fun routeBlocked(): Boolean = route.blocked
+
+    private fun proxyVerifiedOk(): Boolean =
+        route.status == ProxyStatus.CONNECTED &&
+            ipChangeProven(lastDirectIp ?: route.ipBefore, route.exitIp)
+
+    private fun activeAccount(): Account? = accounts.firstOrNull { it.id == activeAccountId }
+
+    private fun dispatch(event: ProxyRouteEvent) {
+        route = transition(route, event)
     }
 
-    private fun confirmDeleteProfile(profile: VpnProfile) {
-        if (vpnState.vpnDesired && vpnState.profileId == profile.id) {
-            toast(
-                s(
-                    "Profil ini sedang dipakai. Matikan VPN dulu sebelum menghapus.",
-                    "This profile is in use. Turn the VPN off before deleting it."
-                )
-            )
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle(s("Hapus profil \"${profile.name}\"?", "Delete profile \"${profile.name}\"?"))
-            .setMessage(
-                s(
-                    "Config terenkripsi profil ini dihapus dari HP. " +
-                        "File .conf aslinya tidak berubah.",
-                    "This profile's encrypted config will be removed from the " +
-                        "phone. The original .conf file is unchanged."
-                )
-            )
-            .setPositiveButton(s("Hapus", "Delete")) { _, _ ->
-                store.deleteProfile(profile.id)
-                profiles = store.loadProfiles()
-                updateManageProfilesLabel()
-                refreshIsolation(reload = true)
-                        toast(s("Profil dihapus.", "Profile deleted."))
-            }
-            .setNegativeButton(s("Batal", "Cancel"), null)
-            .show()
-    }
-
-    private fun importConf(uri: Uri) {
-        io.execute {
-            try {
-                val text = contentResolver.openInputStream(uri)?.use { input ->
-                    // Baca terbatas: file raksasa ditolak tanpa
-                    // dimuat seluruhnya ke memori dulu.
-                    val buffer = ByteArray(64 * 1024 + 1)
-                    var count = 0
-                    while (count < buffer.size) {
-                        val read = input.read(
-                            buffer, count, buffer.size - count
-                        )
-                        if (read < 0) break
-                        count += read
-                    }
-                    val bytes = buffer.copyOf(count)
-                    if (bytes.size > 64 * 1024) {
-                        throw WgConfException("File config terlalu besar (maks 64 KB).")
-                    }
-                    String(bytes, Charsets.UTF_8)
-                } ?: throw WgConfException("File tidak bisa dibuka.")
-                val parsed = WgConfParser.parse(text)
-                val suggested = sanitizeName(
-                    queryDisplayName(uri)?.let {
-                        if (it.lowercase().endsWith(".conf")) {
-                            it.dropLast(5)
-                        } else {
-                            it
-                        }
-                    },
-                    "Windscribe ${parsed.peer.endpoint.host}"
-                )
-                runOnUiThread {
-                    nameInputDialog(s("Nama profil VPN", "VPN profile name"), suggested, s("Simpan", "Save")) { name ->
-                        io.execute {
-                            try {
-                                val profile = store.addProfile(name, text, parsed.summary())
-                                runOnUiThread {
-                                    profiles = store.loadProfiles()
-                                    val wasBlockedNoProfile =
-                                        vpnState.vpnDesired &&
-                                            vpnState.status ==
-                                            VpnStatus.FAILED &&
-                                            profiles.none {
-                                                it.id ==
-                                                    store.selectedProfileId
-                                            }
-                                    if (!vpnState.vpnDesired ||
-                                        wasBlockedNoProfile
-                                    ) {
-                                        store.selectedProfileId = profile.id
-                                    }
-                                    updateManageProfilesLabel()
-                                    refreshIsolation(reload = true)
-                                    if (wasBlockedNoProfile) {
-                                        // Startup fail-closed tanpa
-                                        // profil: impor adalah jalan
-                                        // keluarnya, langsung sambung
-                                        // — jangan suruh menyalakan
-                                        // switch yang sudah nyala.
-                                        toast(
-                                            s(
-                                                "Profil \"${profile.name}\" " +
-                                                    "tersimpan terenkripsi. " +
-                                                    "Menyambungkan VPN…",
-                                                "Profile \"${profile.name}\" " +
-                                                    "saved encrypted. " +
-                                                    "Connecting the VPN…"
-                                            )
-                                        )
-                                        requestConnect(profile)
-                                    } else {
-                                        toast(
-                                            s(
-                                                "Profil \"${profile.name}\" tersimpan " +
-                                                    "terenkripsi. Nyalakan tombol VPN " +
-                                                    "untuk memakai.",
-                                                "Profile \"${profile.name}\" saved " +
-                                                    "encrypted. Turn on the VPN switch " +
-                                                    "to use it."
-                                            )
-                                        )
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                runOnUiThread {
-                                    errorDialog(
-                                        s("Gagal menyimpan profil", "Failed to save profile"),
-                                        localizeErrorMessage(e.message, uiLang)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (e: WgConfException) {
-                runOnUiThread {
-                    toast(
-                        if (e.message != null) {
-                            localizeErrorMessage(e.message, uiLang)
-                        } else {
-                            s("File config tidak valid.", "The config file is not valid.")
-                        }
-                    )
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    toast(
-                        s(
-                            "Import gagal: ${e.message ?: "alasan tidak dikenal"}",
-                            "Import failed: " + localizeErrorMessage(e.message, uiLang)
-                        )
-                    )
-                }
-            }
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? = try {
-        contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
-        }
-    } catch (e: Exception) {
-        null
-    }
-
-    // ---------------- Alur VPN (fail-closed) ----------------
-
-    private fun dispatch(event: VpnEvent) {
-        vpnState = transition(vpnState, event)
-    }
-
-    private fun onToggleOn() {
-        val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
-            ?: profiles.firstOrNull()
-        if (selected == null) {
-            vpnSwitch.isChecked = false
-            toast(
-                s(
-                    "Import file .conf Windscribe dulu, baru nyalakan VPN.",
-                    "Import a Windscribe .conf file first, then turn on the VPN."
-                )
-            )
-            importLauncher.launch(arrayOf("*/*"))
-            return
-        }
-        store.selectedProfileId = selected.id
-        requestConnect(selected)
-    }
-
-    private fun onToggleOff() {
-        vpnWasFailed = false
-        store.vpnDesiredOn = false
-        val generation = vpnState.generation + 1
-        dispatch(VpnEvent.GoDirect(lastDirectIp))
-        stopMonitor()
-        renderState()
-        vpnIo.execute {
-            intentionalStopAtMs = System.currentTimeMillis()
-            tunnelManager.stop()
-            val ip = IpProbe.fetchPublicIp(
-                shouldContinue = { isCurrent(vpnState, generation) }
-            )
-            // Probe ini bisa antre di belakang pekerjaan lain dan
-            // baru jalan sesudah VPN dinyalakan lagi: IP tunnel
-            // tidak boleh tercatat sebagai IP asli.
-            if (ip != null && isCurrent(vpnState, generation) &&
-                vpnState.status == VpnStatus.DIRECT
-            ) {
-                lastDirectIp = ip
-            }
+    private fun refreshDirectIp() {
+        proxyIo.execute {
+            val ip = IpProbe.fetchPublicIp()
+            if (ip != null && route.status == ProxyStatus.DIRECT) lastDirectIp = ip
             runOnUiThread {
-                if (!isCurrent(vpnState, generation)) return@runOnUiThread
-                dispatch(VpnEvent.IpRefresh(ip))
-                renderState()
-                for (w in webViews.values) if (w.url != null) w.reload()
-                // Akun aktif yang belum pernah dimuat (startup
-                // fail-closed lalu VPN dimatikan) tidak boleh
-                // tertinggal halaman kosong.
-                val active = activeWebView()
-                if (active != null && active.url == null &&
-                    !testNoHome
-                ) {
-                    active.loadUrl(HOME_URL)
+                if (route.status == ProxyStatus.DIRECT) {
+                    dispatch(ProxyRouteEvent.Refresh(ip))
+                    renderState()
                 }
             }
         }
     }
 
-    private fun requestConnect(profile: VpnProfile) {
-        val consent = tunnelManager.prepareIntent()
-        if (consent != null) {
-            // Keinginan VPN dicatat sebelum dialog izin: aplikasi
-            // yang mati di tengah dialog tetap fail-closed saat
-            // dibuka lagi, bukan direct.
-            store.vpnDesiredOn = true
-            // Blokir dulu selama menunggu izin: jangan muat Muse direct.
-            dispatch(VpnEvent.ConnectStart(profile.id, profile.name, lastDirectIp))
+    private fun proxyPort(): Int = proxyServer?.port ?: 0
+
+    private fun loopbackProxy(port: Int): java.net.Proxy = java.net.Proxy(
+        java.net.Proxy.Type.HTTP,
+        java.net.InetSocketAddress("127.0.0.1", port)
+    )
+
+    private fun stopActiveProxy() {
+        stopMonitor()
+        proxyServer?.close()
+        proxyServer = null
+        if (WebProxyOverride.supported()) WebProxyOverride.clear {}
+    }
+
+    /** Direct mode: close other accounts' webviews that had a proxy
+     * (with the override cleared they would leak onto the real IP). */
+    private fun closeProxiedOtherWebViews(keepId: String) {
+        val proxied = accounts.filter { it.proxy != null && it.id != keepId }.map { it.id }
+        for (id in proxied) {
+            val web = webViews.remove(id) ?: continue
+            (web.parent as? android.view.ViewGroup)?.removeView(web)
+            try {
+                web.stopLoading()
+                web.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun closeOtherWebViews(keepId: String) {
+        val others = webViews.keys.filter { it != keepId }
+        for (id in others) {
+            val web = webViews.remove(id) ?: continue
+            (web.parent as? android.view.ViewGroup)?.removeView(web)
+            try {
+                web.stopLoading()
+                web.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun failRoute(generation: Long, message: String) {
+        runOnUiThread {
+            if (!isCurrent(route, generation)) return@runOnUiThread
+            dispatch(ProxyRouteEvent.Fail(message))
+            proxyServer?.close()
+            proxyServer = null
+            if (WebProxyOverride.supported()) WebProxyOverride.clear {}
             stopAllLoading()
             renderState()
-            pendingConnectProfile = profile
-            vpnConsentLauncher.launch(consent)
-            return
         }
-        connectVpn(profile)
     }
 
-    private fun connectVpn(profile: VpnProfile) {
-        store.vpnDesiredOn = true
-        dispatch(VpnEvent.ConnectStart(profile.id, profile.name, lastDirectIp))
-        val generation = vpnState.generation
+    /**
+     * Terapkan rute akun aktif. Tanpa proxy: override dibersihkan (Direct).
+     * Dengan proxy: forwarder loopback baru + verifikasi exit IP dulu;
+     * halaman tidak dimuat sebelum IP keluar terbukti beda dari IP asli.
+     */
+    fun applyActiveRoute(loadHome: Boolean) {
+        val account = activeAccount() ?: return
+        val proxy = account.proxy
+        stopMonitor()
+        proxyServer?.close()
+        proxyServer = null
+        if (proxy == null) {
+            dispatch(ProxyRouteEvent.Direct(account.id))
+            closeProxiedOtherWebViews(account.id)
+            WebProxyOverride.clear {
+                runOnUiThread {
+                    if (activeAccountId != account.id) return@runOnUiThread
+                    renderState()
+                    if (loadHome) loadActivePage()
+                }
+            }
+            return
+        }
+        dispatch(ProxyRouteEvent.Start(account.id, lastDirectIp))
+        val generation = route.generation
+        if (!WebProxyOverride.supported()) {
+            failRoute(
+                generation,
+                s(
+                    "WebView di HP ini belum mendukung proxy per akun. Perbarui \"Android System WebView\", atau hapus proxy akun ini.",
+                    "This phone's WebView does not support per-account proxies yet. Update \"Android System WebView\", or clear this account's proxy."
+                )
+            )
+            return
+        }
         stopAllLoading()
         renderState()
-
-        vpnIo.execute {
-            try {
-                val confText = store.readConfText(profile.id)
-                val parsed = WgConfParser.parse(confText)
-                val runtimeConf = WgConfParser.buildRuntimeConf(parsed, packageName)
-
-                // Baseline IP asli wajib ada untuk bukti berganti.
-                // Tunnel lama dimatikan dulu (keadaan CONNECTING
-                // tetap memblokir muatan), lalu IP asli di-probe.
-                // Tanpa baseline, "Terhubung" tidak pernah diklaim:
-                // IP yang terlihat bisa saja IP asli yang bocor.
-                intentionalStopAtMs = System.currentTimeMillis()
-                tunnelManager.stop()
-                if (!isCurrent(vpnState, generation)) return@execute
-                val baseline = IpProbe.fetchPublicIp(
-                    shouldContinue = { isCurrent(vpnState, generation) }
+        proxyIo.execute {
+            val password = store.loadAccountProxyPassword(account.id) ?: ""
+            if (lastDirectIp == null) {
+                val direct = IpProbe.fetchPublicIp()
+                if (direct != null) lastDirectIp = direct
+            }
+            val baseline = lastDirectIp
+            if (baseline == null) {
+                failRoute(
+                    generation,
+                    s(
+                        "IP asli tidak terdeteksi, jadi perubahan IP lewat proxy tidak bisa dibuktikan.",
+                        "Your real IP could not be detected, so an IP change through the proxy cannot be proven."
+                    )
                 )
-                if (!isCurrent(vpnState, generation)) return@execute
-                if (baseline == null) {
-                    throw IllegalStateException(
-                        s(
-                            "IP asli tidak terdeteksi sebelum tunnel " +
-                                "naik, jadi perubahan IP tidak bisa " +
-                                "dibuktikan",
-                            "the real IP could not be detected before " +
-                                "the tunnel came up, so an IP change " +
-                                "cannot be proven"
-                        )
-                    )
-                }
-                lastDirectIp = baseline
-                tunnelManager.start(runtimeConf)
-
-                // Probe IP lewat tunnel sampai terbukti berganti.
-                val deadline = System.currentTimeMillis() + CONNECT_TIMEOUT_MS
-                var verifiedIp: String? = null
-                var lastSeenIp: String? = null
-                while (System.currentTimeMillis() < deadline) {
-                    if (!isCurrent(vpnState, generation)) return@execute
-                    val ip = IpProbe.fetchPublicIp(
-                        timeoutMs = 5_000,
-                        shouldContinue = {
-                            isCurrent(vpnState, generation)
-                        }
-                    )
-                    if (ip != null) {
-                        lastSeenIp = ip
-                        if (ipChangeProven(lastDirectIp, ip)) {
-                            verifiedIp = ip
-                            break
-                        }
-                    }
-                    Thread.sleep(1_500)
-                }
-                runOnUiThread {
-                    if (!isCurrent(vpnState, generation)) return@runOnUiThread
-                    if (verifiedIp != null) {
-                        if (vpnWasFailed) {
-                            vpnWasFailed = false
-                            EventNotifications.notifyVpnReconnected(
-                                this@MainActivity, store
-                            )
-                        }
-                        dispatch(VpnEvent.ConnectOk(verifiedIp))
-                        renderState()
-                        startMonitor(generation)
-                        val web = activeWebView()
-                        if (web?.url == null) web?.loadUrl(HOME_URL)
-                        // Semua akun On reload dengan isolation profil
-                        // baru, bukan cuma akun aktif.
-                        for (w in webViews.values) if (w.url != null) w.reload()
-                    } else {
-                        val reason = when {
-                            lastSeenIp != null && lastSeenIp == lastDirectIp -> s(
-                                "IP tidak berubah setelah tunnel naik ($lastSeenIp). " +
-                                    "Trafik tetap diblokir. Periksa lokasi/port .conf, " +
-                                    "lalu Coba lagi atau matikan VPN.",
-                                "The IP did not change after the tunnel came up " +
-                                    "($lastSeenIp). Traffic stays blocked. Check the " +
-                                    ".conf location/port, then Try again or turn the VPN off."
-                            )
-                            else -> s(
-                                "Tunnel naik tapi IP publik tidak terverifikasi " +
-                                    "(jaringan mungkin memblokir UDP). Trafik tetap " +
-                                    "diblokir. Coba jaringan lain, Coba lagi, " +
-                                    "atau matikan VPN.",
-                                "The tunnel came up but the public IP could not be " +
-                                    "verified (the network may block UDP). Traffic " +
-                                    "stays blocked. Try another network, Try again, " +
-                                    "or turn the VPN off."
-                            )
-                        }
-                        AppLog.log("vpn_failed ip_not_verified")
-                        vpnWasFailed = true
-                        EventNotifications.notifyVpnDropped(
-                            this@MainActivity, store
-                        )
-                        dispatch(VpnEvent.ConnectFail(reason))
-                        renderState()
-                    }
-                }
-            } catch (e: WgConfException) {
-                AppLog.log("vpn_failed config: ${e.message}")
-                runOnUiThread {
-                    if (!isCurrent(vpnState, generation)) return@runOnUiThread
-                    dispatch(VpnEvent.ConnectFail(localizeErrorMessage(e.message, uiLang)))
-                    renderState()
-                }
+                return@execute
+            }
+            val server = LocalProxyServer(proxy, password)
+            val port = try {
+                server.start()
             } catch (e: Exception) {
-                runOnUiThread {
-                    if (!isCurrent(vpnState, generation)) return@runOnUiThread
-                    dispatch(
-                        VpnEvent.ConnectFail(
-                            s(
-                                "Gagal menyambung: ${e.message ?: "alasan tidak dikenal"}. " +
-                                    "Trafik tetap diblokir.",
-                                "Failed to connect: " +
-                                    localizeErrorMessage(e.message, uiLang) +
-                                    " Traffic stays blocked."
-                            )
-                        )
+                failRoute(
+                    generation,
+                    s("Forwarder proxy lokal gagal mulai: ", "The local proxy forwarder failed to start: ") +
+                        (e.message ?: "?")
+                )
+                return@execute
+            }
+            val exitIp = IpProbe.fetchPublicIp(
+                proxy = loopbackProxy(port),
+                shouldContinue = { isCurrent(route, generation) }
+            )
+            if (!isCurrent(route, generation)) {
+                server.close()
+                return@execute
+            }
+            if (exitIp == null) {
+                server.close()
+                failRoute(
+                    generation,
+                    s(
+                        "Proxy tidak menjawab. Periksa host, port, username, password. Trafik akun ini tetap diblokir.",
+                        "The proxy did not answer. Check host, port, username, password. This account's traffic stays blocked."
                     )
-                    renderState()
+                )
+                return@execute
+            }
+            if (!ipChangeProven(baseline, exitIp)) {
+                server.close()
+                failRoute(
+                    generation,
+                    s(
+                        "IP keluar masih $exitIp (sama dengan IP asli). Trafik akun ini tetap diblokir.",
+                        "The exit IP is still $exitIp (same as your real IP). This account's traffic stays blocked."
+                    )
+                )
+                return@execute
+            }
+            runOnUiThread {
+                if (!isCurrent(route, generation) || activeAccountId != account.id) {
+                    server.close()
+                    return@runOnUiThread
+                }
+                // The override is process-wide: only the active account's
+                // webview may stay alive while a proxy is set.
+                closeOtherWebViews(account.id)
+                proxyServer = server
+                WebProxyOverride.applyLoopback(port) { ok ->
+                    runOnUiThread {
+                        if (!isCurrent(route, generation) || activeAccountId != account.id) {
+                            return@runOnUiThread
+                        }
+                        if (!ok) {
+                            server.close()
+                            proxyServer = null
+                            dispatch(ProxyRouteEvent.Fail(s(
+                                "WebView menolak override proxy.",
+                                "WebView refused the proxy override."
+                            )))
+                            renderState()
+                        } else {
+                            dispatch(ProxyRouteEvent.Ok(exitIp))
+                            renderState()
+                            startMonitor(generation)
+                            if (loadHome) loadActivePage()
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /** Load the active account's page; the webview must already exist. */
+    private fun loadActivePage() {
+        val account = activeAccount() ?: return
+        if (account.sleeping) return
+        val web = webViews[account.id] ?: return
+        if (web.url == null) web.loadUrl(HOME_URL)
     }
 
     private var monitorGeneration: Long = -1
-    @Volatile private var monitorProbeInFlight = false
 
     private fun startMonitor(generation: Long) {
         monitorGeneration = generation
         mainHandler.postDelayed(object : Runnable {
             override fun run() {
                 if (monitorGeneration != generation ||
-                    vpnState.status != VpnStatus.CONNECTED ||
-                    !isCurrent(vpnState, generation)
+                    route.status != ProxyStatus.CONNECTED ||
+                    !isCurrent(route, generation)
                 ) {
                     return
                 }
-                // Probe sebelumnya belum selesai (jaringan lambat):
-                // jangan tumpuk probe baru di antrean tiap interval.
-                if (monitorProbeInFlight) {
+                if (proxyMonitorInFlight) {
                     mainHandler.postDelayed(this, MONITOR_INTERVAL_MS)
                     return
                 }
-                monitorProbeInFlight = true
-                vpnIo.execute {
+                val port = proxyPort()
+                if (port <= 0) return
+                proxyMonitorInFlight = true
+                proxyIo.execute {
                     try {
-                        val up = tunnelManager.isUp()
-                        val ip = if (up) {
-                            IpProbe.fetchPublicIp(
-                                timeoutMs = 5_000,
-                                shouldContinue = {
-                                    monitorGeneration == generation &&
-                                        vpnState.status == VpnStatus.CONNECTED
-                                }
-                            )
-                        } else {
-                            null
-                        }
+                        val ip = IpProbe.fetchPublicIp(
+                            timeoutMs = 5_000,
+                            proxy = loopbackProxy(port),
+                            shouldContinue = {
+                                monitorGeneration == generation &&
+                                    route.status == ProxyStatus.CONNECTED
+                            }
+                        )
                         runOnUiThread {
                             if (monitorGeneration != generation ||
-                                vpnState.status != VpnStatus.CONNECTED
+                                route.status != ProxyStatus.CONNECTED
                             ) {
                                 return@runOnUiThread
                             }
                             when {
-                                !up -> {
-                                    vpnWasFailed = true
-                                    EventNotifications.notifyVpnDropped(
-                                        this@MainActivity, store
-                                    )
-                                    dispatch(
-                                        VpnEvent.ConnectFail(
-                                            s(
-                                                "Tunnel VPN putus. Trafik diblokir supaya IP " +
-                                                    "asli tidak bocor. Klik Coba lagi, atau matikan VPN.",
-                                                "The VPN tunnel dropped. Traffic is blocked so " +
-                                                    "your real IP does not leak. Tap Try again, " +
-                                                    "or turn the VPN off."
-                                            )
+                                ip == null -> {
+                                    valveFail(
+                                        generation,
+                                        s(
+                                            "Proxy berhenti menjawab. Trafik diblokir supaya IP asli tidak bocor. Klik Coba lagi.",
+                                            "The proxy stopped answering. Traffic is blocked so your real IP does not leak. Tap Try again."
                                         )
                                     )
-                                    stopAllLoading()
-                                    renderState()
                                 }
-                                ip != null && lastDirectIp != null && ip == lastDirectIp -> {
-                                    vpnWasFailed = true
-                                    EventNotifications.notifyVpnDropped(
-                                        this@MainActivity, store
-                                    )
-                                    dispatch(
-                                        VpnEvent.ConnectFail(
-                                            s(
-                                                "IP kembali ke IP asli ($ip) padahal VPN " +
-                                                    "seharusnya nyala. Trafik diblokir. " +
-                                                    "Klik Coba lagi, atau matikan VPN.",
-                                                "The IP returned to your real IP ($ip) even " +
-                                                    "though the VPN should be on. Traffic is " +
-                                                    "blocked. Tap Try again, or turn the VPN off."
-                                            )
+                                lastDirectIp != null && ip == lastDirectIp -> {
+                                    valveFail(
+                                        generation,
+                                        s(
+                                            "IP kembali ke IP asli ($ip) padahal proxy seharusnya aktif. Trafik diblokir. Klik Coba lagi.",
+                                            "The IP returned to your real IP ($ip) even though the proxy should be active. Traffic is blocked. Tap Try again."
                                         )
                                     )
-                                    stopAllLoading()
-                                    renderState()
                                 }
                                 ip != null -> {
-                                    dispatch(VpnEvent.IpRefresh(ip))
+                                    dispatch(ProxyRouteEvent.Refresh(ip))
                                     renderState()
                                 }
                             }
                         }
                     } finally {
-                        monitorProbeInFlight = false
+                        proxyMonitorInFlight = false
                     }
                 }
                 mainHandler.postDelayed(this, MONITOR_INTERVAL_MS)
@@ -6920,24 +6476,171 @@ class MainActivity : AppCompatActivity() {
         }, MONITOR_INTERVAL_MS)
     }
 
+    private fun valveFail(generation: Long, message: String) {
+        if (monitorGeneration != generation || route.status != ProxyStatus.CONNECTED) return
+        dispatch(ProxyRouteEvent.Fail(message))
+        proxyServer?.close()
+        proxyServer = null
+        if (WebProxyOverride.supported()) WebProxyOverride.clear {}
+        stopAllLoading()
+        if (store.notifyProxyEvents) EventNotifications.notifyProxyDropped(this, store)
+        renderState()
+    }
+
     private fun stopMonitor() {
         monitorGeneration = -1
     }
 
-    private fun refreshDirectIp() {
-        vpnIo.execute {
-            val ip = IpProbe.fetchPublicIp()
-            // Antrean io bisa membuat probe ini jalan sesudah VPN
-            // nyala: IP tunnel bukan IP asli.
-            if (ip != null && vpnState.status == VpnStatus.DIRECT &&
-                !tunnelManager.isUp()
-            ) {
-                lastDirectIp = ip
+    private fun kindLabel(kind: String): String =
+        if (kind == "http") s("Jenis: HTTP", "Type: HTTP") else s("Jenis: SOCKS5", "Type: SOCKS5")
+
+    private fun proxyFieldError(field: ProxyField): String = when (field) {
+        ProxyField.KIND -> s("Pilih SOCKS5 atau HTTP.", "Choose SOCKS5 or HTTP.")
+        ProxyField.HOST -> s("Host proxy tidak valid.", "That proxy host does not look valid.")
+        ProxyField.PORT -> s("Port harus 1-65535.", "Port must be 1-65535.")
+        ProxyField.USERNAME -> s("Username proxy tidak valid.", "That proxy username is not valid.")
+    }
+
+    private fun clearActiveProxy() {
+        val account = activeAccount() ?: return
+        if (account.proxy == null) {
+            toast(s("Akun ini tidak memakai proxy.", "This account has no proxy."))
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(s("Hapus proxy akun ini?", "Clear this account's proxy?"))
+            .setMessage(
+                s(
+                    "Akun ini akan langsung memakai IP asli.",
+                    "This account will use your real IP directly."
+                )
+            )
+            .setPositiveButton(s("Hapus", "Clear")) { _, _ ->
+                account.proxy = null
+                store.deleteAccountProxyPassword(account.id)
+                saveAccounts()
+                applyActiveRoute(true)
             }
-            runOnUiThread {
-                if (vpnState.status == VpnStatus.DIRECT) {
-                    dispatch(VpnEvent.IpRefresh(ip))
-                    renderState()
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .show()
+    }
+
+    private fun proxyDialog() {
+        val account = activeAccount() ?: return
+        val existing = account.proxy
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+        }
+        var kind = existing?.kind ?: "socks5"
+        val kindButton = Button(this).apply { text = kindLabel(kind) }
+        val hostInput = EditText(this).apply {
+            hint = "Host"
+            setText(existing?.host ?: "")
+            isSingleLine = true
+        }
+        val portInput = EditText(this).apply {
+            hint = "Port"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(existing?.port?.toString() ?: "")
+            isSingleLine = true
+        }
+        val userInput = EditText(this).apply {
+            hint = s("Username (opsional)", "Username (optional)")
+            setText(existing?.username ?: "")
+            isSingleLine = true
+        }
+        val passInput = EditText(this).apply {
+            hint = if (existing?.hasAuth == true && store.hasAccountProxyPassword(account.id)) {
+                s("Password (kosongkan = tetap)", "Password (leave empty to keep)")
+            } else {
+                s("Password (opsional)", "Password (optional)")
+            }
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSingleLine = true
+        }
+        val resultText = label("", 13f, color = inkSecondary).apply {
+            isSingleLine = false
+            setPadding(0, dp(6), 0, 0)
+        }
+        content.addView(kindButton)
+        content.addView(hostInput)
+        content.addView(portInput)
+        content.addView(userInput)
+        content.addView(passInput)
+        content.addView(resultText)
+        kindButton.setOnClickListener {
+            kind = if (kind == "socks5") "http" else "socks5"
+            kindButton.text = kindLabel(kind)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(s("Proxy akun: ${account.name}", "Account proxy: ${account.name}"))
+            .setView(content)
+            .setPositiveButton(s("Simpan", "Save"), null)
+            .setNeutralButton(s("Tes", "Test"), null)
+            .setNegativeButton(s("Batal", "Cancel"), null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val host = hostInput.text.toString().trim()
+            val port = portInput.text.toString().trim().toIntOrNull() ?: 0
+            val username = userInput.text.toString().trim()
+            val problem = ProxyRules.validate(kind, host, port, username)
+            if (problem != null) {
+                resultText.text = proxyFieldError(problem)
+                return@setOnClickListener
+            }
+            val typed = passInput.text.toString()
+            if (username.isNotEmpty() && typed.isEmpty() &&
+                !store.hasAccountProxyPassword(account.id)
+            ) {
+                resultText.text = s("Masukkan password proxy.", "Enter the proxy password.")
+                return@setOnClickListener
+            }
+            account.proxy = AccountProxy(kind, host, port, username)
+            if (username.isEmpty()) {
+                store.deleteAccountProxyPassword(account.id)
+            } else if (typed.isNotEmpty()) {
+                store.saveAccountProxyPassword(account.id, typed)
+            }
+            saveAccounts()
+            dialog.dismiss()
+            applyActiveRoute(true)
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            val host = hostInput.text.toString().trim()
+            val port = portInput.text.toString().trim().toIntOrNull() ?: 0
+            val username = userInput.text.toString().trim()
+            val problem = ProxyRules.validate(kind, host, port, username)
+            if (problem != null) {
+                resultText.text = proxyFieldError(problem)
+                return@setOnClickListener
+            }
+            val password = passInput.text.toString()
+                .ifEmpty { store.loadAccountProxyPassword(account.id) ?: "" }
+            resultText.text = s("Menguji…", "Testing…")
+            val started = System.currentTimeMillis()
+            proxyIo.execute {
+                val server = LocalProxyServer(AccountProxy(kind, host, port, username), password)
+                val testPort = try {
+                    server.start()
+                } catch (e: Exception) {
+                    -1
+                }
+                val ip = if (testPort > 0) {
+                    IpProbe.fetchPublicIp(proxy = loopbackProxy(testPort))
+                } else {
+                    null
+                }
+                server.close()
+                val ms = System.currentTimeMillis() - started
+                runOnUiThread {
+                    resultText.text = if (ip != null) {
+                        s("✓ Exit IP $ip · ${ms}ms", "✓ Exit IP $ip · ${ms}ms")
+                    } else {
+                        s("✗ Proxy tidak menjawab.", "✗ The proxy did not answer.")
+                    }
                 }
             }
         }
@@ -7163,7 +6866,7 @@ class MainActivity : AppCompatActivity() {
                                 "encrypted for this account."
                         )
                     )
-                    if (account.id == activeAccountId && !vpnState.blocked) {
+                    if (account.id == activeAccountId && !routeBlocked()) {
                         activeWebView()?.reload()
                     }
                 }
@@ -7263,13 +6966,13 @@ class MainActivity : AppCompatActivity() {
         val buffer = ByteArray(64 * 1024)
         while (true) {
             // Download HTTP yang sedang jalan tidak boleh lanjut
-            // direct sesudah VPN putus/menyambung (fail-closed);
+            // direct sesudah proxy putus/menyambung (fail-closed);
             // file parsial dibuang pemanggil.
-            if (abortIfBlocked && vpnState.blocked) {
+            if (abortIfBlocked && routeBlocked()) {
                 throw IllegalStateException(
                     s(
-                        "VPN belum terbukti tersambung (fail-closed)",
-                        "VPN not proven connected (fail-closed)"
+                        "proxy belum terbukti tersambung (fail-closed)",
+                        "proxy not proven connected (fail-closed)"
                     )
                 )
             }
@@ -7474,7 +7177,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * HTTP download inside the app, so traffic follows the app VPN
+     * HTTP download inside the app, so traffic follows the app proxy
      * tunnel (fail-closed included) instead of escaping through
      * DownloadManager. Redirects are followed manually (max 5) and
      * the session cookie only goes to the original host or muse.ai,
@@ -7490,11 +7193,11 @@ class MainActivity : AppCompatActivity() {
         var currentUrl = url
         var redirects = 0
         while (true) {
-            if (vpnState.blocked) {
+            if (routeBlocked()) {
                 throw IllegalStateException(
                     s(
-                        "VPN belum terbukti tersambung (fail-closed)",
-                        "VPN not proven connected (fail-closed)"
+                        "proxy belum terbukti tersambung (fail-closed)",
+                        "proxy not proven connected (fail-closed)"
                     )
                 )
             }
@@ -7574,9 +7277,9 @@ class MainActivity : AppCompatActivity() {
             ),
             choices = listOf(
                 s(
-                    "VPN putus / terhubung kembali",
-                    "VPN dropped / reconnected"
-                ) + mark(store.notifyVpnEvents),
+                    "proxy putus / terhubung kembali",
+                    "proxy dropped / reconnected"
+                ) + mark(store.notifyProxyEvents),
                 s("Download selesai", "Download finished") +
                     mark(store.notifyDownloads),
                 s(
@@ -7590,8 +7293,8 @@ class MainActivity : AppCompatActivity() {
         ) { which ->
             val turningOn = when (which) {
                 0 -> {
-                    store.notifyVpnEvents = !store.notifyVpnEvents
-                    store.notifyVpnEvents
+                    store.notifyProxyEvents = !store.notifyProxyEvents
+                    store.notifyProxyEvents
                 }
                 1 -> {
                     store.notifyDownloads = !store.notifyDownloads
@@ -8109,7 +7812,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun diagnosticsReport(): String {
         val eff = currentEffectiveIsolation()
-        val selected = profiles.firstOrNull { it.id == store.selectedProfileId }
         val webViewVersion = try {
             WebViewCompat.getCurrentWebViewPackage(this)?.versionName
         } catch (e: Exception) {
@@ -8125,13 +7827,13 @@ class MainActivity : AppCompatActivity() {
                 webViewVersion = webViewVersion ?: "?",
                 multiProfileSupported = multiProfileSupported,
                 accountCount = accounts.size,
-                profileCount = profiles.size,
-                // Nama/endpoint profil adalah data pengguna; laporan
-                // hanya bilang ada/tidak.
-                selectedProfile = selected?.let {
+                proxyCount = accounts.count { it.proxy != null },
+                // Host proxy adalah data pengguna; laporan hanya
+                // bilang ada/tidak.
+                proxyActive = activeAccount()?.proxy?.let {
                     s("ada", "present")
                 },
-                vpnStatus = vpnState.status.name,
+                proxyStatus = route.status.name,
                 uiLanguage = uiLang.name,
                 isolationSummary = "tz=${store.isolation.tzMode.name.lowercase()}" +
                     "→${eff.timeZone ?: "system"}" +
@@ -8142,7 +7844,7 @@ class MainActivity : AppCompatActivity() {
                 skippedUpdateVersion = store.skippedUpdateVersion,
                 previousCrash = AppLog.hasUnseenCrash(),
                 customDownloadFolder = store.downloadTreeUri != null,
-                notifyVpnEvents = store.notifyVpnEvents,
+                notifyProxyEvents = store.notifyProxyEvents,
                 notifyDownloads = store.notifyDownloads,
                 notifySound = store.notifySound,
                 logTail = AppLog.readTail()
@@ -8234,59 +7936,43 @@ class MainActivity : AppCompatActivity() {
     private fun renderState() {
         if (!::statusText.isInitialized) return
         refreshIsolation()
-        val state = vpnState
-        statusText.text = when (state.status) {
-            VpnStatus.DIRECT -> s("VPN mati", "VPN off")
-            VpnStatus.CONNECTING -> s("Menyambung VPN…", "Connecting VPN…")
-            VpnStatus.CONNECTED -> s("VPN terhubung", "VPN connected")
-            VpnStatus.FAILED -> s("VPN gagal — trafik diblokir", "VPN failed — traffic blocked")
+        val state = route
+        val proxy = activeAccount()?.proxy
+        statusText.text = when {
+            proxy == null -> s("Tanpa proxy — IP asli", "No proxy — real IP")
+            state.status == ProxyStatus.CONNECTING -> s("Memeriksa proxy…", "Checking proxy…")
+            state.status == ProxyStatus.CONNECTED -> s("Proxy terhubung", "Proxy connected")
+            state.status == ProxyStatus.FAILED -> s("Proxy gagal — trafik diblokir", "Proxy failed — traffic blocked")
+            else -> s("Tanpa proxy — IP asli", "No proxy — real IP")
         }
         updateRouteChip()
-        updateManageProfilesLabel()
         statusText.setTextColor(
             when (state.status) {
-                VpnStatus.DIRECT -> ink
-                VpnStatus.CONNECTING -> warning
-                VpnStatus.CONNECTED -> success
-                VpnStatus.FAILED -> danger
+                ProxyStatus.DIRECT -> ink
+                ProxyStatus.CONNECTING -> warning
+                ProxyStatus.CONNECTED -> success
+                ProxyStatus.FAILED -> danger
             }
         )
         ipText.text = when {
-            // Singkat saja supaya tidak menimpa switch VPN di bar
-            // sempit: status di atasnya sudah bilang mati/terhubung.
-            state.ipNow != null && state.status == VpnStatus.CONNECTED ->
-                "IP: ${state.ipNow}" +
-                    (state.profileName?.let { "\n$it" } ?: "")
-            state.ipNow != null -> "IP: ${state.ipNow}"
-            state.status == VpnStatus.CONNECTING -> s("IP: memeriksa…", "IP: checking…")
+            state.exitIp != null && state.status == ProxyStatus.CONNECTED -> "IP: ${state.exitIp}"
+            state.status == ProxyStatus.CONNECTING -> s("IP: memeriksa…", "IP: checking…")
             else -> "IP: —"
         }
-        if (::vpnSwitch.isInitialized &&
-            vpnSwitch.isChecked != state.vpnDesired
-        ) {
-            vpnSwitch.isChecked = state.vpnDesired
-        }
         if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
-        // Kode negara rute pada baris Akun ikut segar saat
-        // rute/isolasi berubah selagi layar Akun terbuka.
         if (currentTab == DeckTab.ACCOUNTS) refreshHub()
         retryButton.visibility =
-            if (state.status == VpnStatus.FAILED) View.VISIBLE else View.GONE
-
+            if (state.status == ProxyStatus.FAILED) View.VISIBLE else View.GONE
         if (state.blocked) {
-            blockedTitle.text = if (state.status == VpnStatus.CONNECTING) {
-                s("Menyambung VPN…", "Connecting VPN…")
+            blockedTitle.text = if (state.status == ProxyStatus.CONNECTING) {
+                s("Memeriksa proxy…", "Checking proxy…")
             } else {
-                s("VPN gagal", "VPN failed")
+                s("Proxy gagal", "Proxy failed")
             }
-            // Pesan CONNECTING bawaan state machine masih Bahasa
-            // Indonesia; tampilkan versi bahasa UI. Pesan FAILED sudah
-            // dibuat dalam bahasa UI saat dispatch, tapi tetap dilewatkan
-            // penerjemah error untuk jaga-jaga.
-            blockedMessage.text = if (state.status == VpnStatus.CONNECTING) {
+            blockedMessage.text = if (state.status == ProxyStatus.CONNECTING) {
                 s(
-                    "Menyambung… muatan diblokir sementara supaya IP asli tidak bocor.",
-                    "Connecting… loading is blocked for now so your real IP does not leak."
+                    "Memeriksa proxy akun ini… halaman diblokir sementara supaya IP asli tidak bocor.",
+                    "Checking this account's proxy… the page is blocked for now so your real IP does not leak."
                 )
             } else {
                 localizeErrorMessage(state.message, uiLang)

@@ -14,7 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Notifikasi sistem untuk peristiwa aplikasi: VPN putus/terhubung
+ * Notifikasi sistem untuk peristiwa aplikasi: Proxy putus/terhubung
  * kembali dan download selesai (folder custom). Suara opsional,
  * bawaan menyala. Channel bersuara dan senyap dipisah karena setelan
  * suara channel Android tidak bisa diubah sesudah dibuat.
@@ -23,26 +23,26 @@ import androidx.core.content.ContextCompat
  * dan tiap jenis bisa dimatikan di dialog Notifikasi….
  */
 object EventNotifications {
-    private const val ID_VPN = 3001
+    private const val ID_PROXY = 3001
     private const val ID_DOWNLOAD = 3002
     private const val ID_AGENT_BASE = 4000
 
     /** Extra intent: buka akun ini (dari notifikasi radar). */
     const val EXTRA_OPEN_ACCOUNT_ID = "openAccountId"
 
-    fun notifyVpnDropped(context: Context, store: Store) {
-        if (!store.notifyVpnEvents) return
+    fun notifyProxyDropped(context: Context, store: Store) {
+        if (!store.notifyProxyEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn_alert",
-            channelName = if (id) "Status VPN" else "VPN status",
+            context, store, ID_PROXY, channelBase = "proxy_alert",
+            channelName = if (id) "Status Proxy" else "Proxy status",
             title = if (id) {
-                "VPN gagal/terputus — trafik diblokir"
+                "Proxy gagal/terputus — trafik diblokir"
             } else {
-                "VPN failed/dropped — traffic blocked"
+                "Proxy failed/dropped — traffic blocked"
             },
             body = if (id) {
-                "Tunnel putus. Muse Deck memblokir trafik akun supaya " +
+                "Proxy putus. Muse Deck memblokir trafik akun supaya " +
                     "IP asli tidak bocor. Buka aplikasi untuk Coba lagi."
             } else {
                 "The tunnel dropped. Muse Deck is blocking account " +
@@ -54,15 +54,15 @@ object EventNotifications {
         )
     }
 
-    fun notifyVpnReconnected(context: Context, store: Store) {
-        if (!store.notifyVpnEvents) return
+    fun notifyProxyReconnected(context: Context, store: Store) {
+        if (!store.notifyProxyEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn_info",
-            channelName = if (id) "Status VPN" else "VPN status",
-            title = if (id) "VPN terhubung kembali" else "VPN reconnected",
+            context, store, ID_PROXY, channelBase = "proxy_info",
+            channelName = if (id) "Status Proxy" else "Proxy status",
+            title = if (id) "Proxy terhubung kembali" else "Proxy reconnected",
             body = if (id) {
-                "Tunnel naik lagi dan IP terverifikasi berganti."
+                "Proxy naik lagi dan IP terverifikasi berganti."
             } else {
                 "The tunnel is back up and the IP change is verified."
             },

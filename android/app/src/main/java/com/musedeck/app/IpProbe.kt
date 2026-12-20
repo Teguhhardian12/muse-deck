@@ -4,13 +4,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Probe IP publik dari dalam aplikasi. Karena tunnel hanya mencakup
- * package ini (IncludedApplications), probe ini melihat IP yang sama
- * dengan yang dilihat WebView akun — itulah buktinya sebelum status
- * boleh jadi "Terhubung".
+ * Probe IP publik dari dalam aplikasi — langsung, atau lewat proxy
+ * tertentu ([proxy], mis. forwarder loopback akun). Dipakai sebagai
+ * bukti sebelum akun boleh dimuat: IP keluar lewat proxy harus beda
+ * dari IP asli.
  *
- * Layanan cek IP melihat IP yang sedang dipakai (asli saat VPN mati,
- * IP VPN saat nyala), tidak melihat akun Muse. Sama seperti desktop.
+ * Layanan cek IP melihat IP yang sedang dipakai, tidak melihat akun Muse.
  */
 object IpProbe {
     private val ENDPOINTS = listOf(
@@ -60,12 +59,15 @@ object IpProbe {
      */
     fun fetchPublicIp(
         timeoutMs: Int = 8_000,
+        proxy: java.net.Proxy? = null,
         shouldContinue: () -> Boolean = { true }
     ): String? {
         for (endpoint in ENDPOINTS) {
             if (!shouldContinue()) return null
             try {
-                val conn = URL(endpoint).openConnection() as HttpURLConnection
+                val raw = URL(endpoint).openConnection()
+                val conn = (if (proxy != null) URL(endpoint).openConnection(proxy) else raw)
+                    as HttpURLConnection
                 conn.connectTimeout = timeoutMs
                 conn.readTimeout = timeoutMs
                 conn.instanceFollowRedirects = true

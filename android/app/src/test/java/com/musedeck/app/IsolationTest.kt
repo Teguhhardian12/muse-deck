@@ -24,36 +24,22 @@ class IsolationTest {
     }
 
     @Test
-    fun `auto selalu ikut profil terpilih termasuk direct`() {
+    fun `auto mengikuti hostname proxy akun`() {
         val s = IsolationSettings()
-        val vpn = effectiveIsolation(s, true, "SG - Laksa", "sin-1.example.com:443")
-        assertEquals("Asia/Singapore", vpn.timeZone)
-        assertEquals("en-SG", vpn.language)
-        // VPN mati/Direct: pasangan timezone+bahasa tetap dari profil,
-        // timezone sistem tidak bocor (bug v0.3.0).
-        val direct = effectiveIsolation(s, false, "SG - Laksa", null)
-        assertEquals("Asia/Singapore", direct.timeZone)
-        assertEquals("en-SG", direct.language)
-        // Ganti profil negara lain ikut berubah walau VPN mati.
-        val tokyo = effectiveIsolation(s, false, "JP - Tokyo", null)
+        val sg = effectiveIsolation(s, "sin-1.example.com")
+        assertEquals("Asia/Singapore", sg.timeZone)
+        assertEquals("en-SG", sg.language)
+        val tokyo = effectiveIsolation(s, "hnd-287.example.com")
         assertEquals("Asia/Tokyo", tokyo.timeZone)
         assertEquals("ja-JP", tokyo.language)
-        // Belum ada profil sama sekali: Auto tetap tidak pernah
-        // menampilkan nilai sistem asli — netral UTC/en-US.
-        val noProfile = effectiveIsolation(s, false, null, null)
-        assertEquals("UTC", noProfile.timeZone)
-        assertEquals("en-US", noProfile.language)
-        // Profil ada tapi lokasi tak terdeteksi + Direct: UTC, bukan sistem.
-        val unknown = effectiveIsolation(s, false, "Profil saya", "vpn.example.org:51820")
+        // Tanpa proxy: netral UTC/en-US, tidak pernah nilai sistem asli.
+        val none = effectiveIsolation(s, null)
+        assertEquals("UTC", none.timeZone)
+        assertEquals("en-US", none.language)
+        // Proxy ada tapi lokasi tak terdeteksi: UTC, bukan sistem.
+        val unknown = effectiveIsolation(s, "proxy.example.org")
         assertEquals("UTC", unknown.timeZone)
         assertEquals("en-US", unknown.language)
-    }
-
-    @Test
-    fun `auto vpn tak terdeteksi jatuh ke UTC bukan zona asli`() {
-        val eff = effectiveIsolation(IsolationSettings(), true, "Profil saya", "vpn.example.org:51820")
-        assertEquals("UTC", eff.timeZone)
-        assertEquals("en-US", eff.language)
     }
 
     @Test
@@ -62,11 +48,11 @@ class IsolationTest {
             tzMode = IsolationMode.CUSTOM, tzCustom = "America/New_York",
             langMode = IsolationMode.CUSTOM, langCustom = "en-US"
         )
-        assertEquals("America/New_York", effectiveIsolation(custom, false, null, null).timeZone)
+        assertEquals("America/New_York", effectiveIsolation(custom, null).timeZone)
         val system = IsolationSettings(
             tzMode = IsolationMode.SYSTEM, langMode = IsolationMode.SYSTEM
         )
-        assertNull(effectiveIsolation(system, true, "SG", null).timeZone)
+        assertNull(effectiveIsolation(system, "sg.example.com").timeZone)
         assertEquals("UTC", sanitizeZone("'; alert(1); //"))
         assertEquals("en-US", sanitizeLanguage("x';evil"))
     }

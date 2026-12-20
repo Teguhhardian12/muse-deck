@@ -19,9 +19,9 @@ data class DiagnosticsInfo(
     val webViewVersion: String,
     val multiProfileSupported: Boolean,
     val accountCount: Int,
-    val profileCount: Int,
-    val selectedProfile: String?,
-    val vpnStatus: String,
+    val proxyCount: Int,
+    val proxyActive: String?,
+    val proxyStatus: String,
     val uiLanguage: String,
     val isolationSummary: String,
     val updateAutoCheck: Boolean,
@@ -29,7 +29,7 @@ data class DiagnosticsInfo(
     val skippedUpdateVersion: String?,
     val previousCrash: Boolean,
     val customDownloadFolder: Boolean,
-    val notifyVpnEvents: Boolean,
+    val notifyProxyEvents: Boolean,
     val notifyDownloads: Boolean,
     val notifySound: Boolean,
     val logTail: String
@@ -87,14 +87,14 @@ fun buildDiagnosticsReport(info: DiagnosticsInfo, language: UiLanguage): String 
             )
         )
         appendLine(line("Jumlah akun", "Accounts", info.accountCount))
-        appendLine(line("Jumlah profil VPN", "VPN profiles", info.profileCount))
+        appendLine(line("Akun ber-proxy", "Accounts with proxy", info.proxyCount))
         appendLine(
             line(
-                "Profil VPN terpilih", "Selected VPN profile",
-                info.selectedProfile ?: none
+                "Proxy akun aktif", "Active account proxy",
+                info.proxyActive ?: none
             )
         )
-        appendLine(line("Status VPN", "VPN status", info.vpnStatus))
+        appendLine(line("Status proxy akun aktif", "Active account proxy status", info.proxyStatus))
         appendLine(line("Bahasa tampilan", "Display language", info.uiLanguage))
         appendLine(line("Isolasi privasi", "Privacy isolation", info.isolationSummary))
         appendLine(
@@ -129,9 +129,9 @@ fun buildDiagnosticsReport(info: DiagnosticsInfo, language: UiLanguage): String 
         )
         appendLine(
             line(
-                "Notifikasi VPN/download/suara",
-                "VPN/download/sound notifications",
-                "${yesNo(info.notifyVpnEvents)}/${yesNo(info.notifyDownloads)}" +
+                "Notifikasi proxy/download/suara",
+                "Proxy/download/sound notifications",
+                "${yesNo(info.notifyProxyEvents)}/${yesNo(info.notifyDownloads)}" +
                     "/${yesNo(info.notifySound)}"
             )
         )

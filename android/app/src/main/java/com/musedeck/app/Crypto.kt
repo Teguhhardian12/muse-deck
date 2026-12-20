@@ -35,10 +35,10 @@ object Crypto {
         val raw = try {
             Base64.getDecoder().decode(blob.trim())
         } catch (e: IllegalArgumentException) {
-            throw WgConfException("Config tersimpan rusak (bukan base64). Import ulang file .conf.")
+            throw SecretException("Config tersimpan rusak (bukan base64). Import ulang file .conf.")
         }
         if (raw.size <= IV_BYTES) {
-            throw WgConfException("Config tersimpan rusak (terlalu pendek). Import ulang file .conf.")
+            throw SecretException("Config tersimpan rusak (terlalu pendek). Import ulang file .conf.")
         }
         val iv = raw.copyOfRange(0, IV_BYTES)
         val body = raw.copyOfRange(IV_BYTES, raw.size)
@@ -47,7 +47,7 @@ object Crypto {
         return try {
             String(cipher.doFinal(body), Charsets.UTF_8)
         } catch (e: Exception) {
-            throw WgConfException(
+            throw SecretException(
                 "Config tersimpan tidak bisa dibuka (kunci perangkat berubah?). " +
                     "Hapus profil ini lalu import ulang file .conf."
             )

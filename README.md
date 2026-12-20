@@ -54,13 +54,17 @@ that account's route status (`off` / `connecting` / `connected` + exit IP /
 The bottom status strip and top-bar chip show the **active account's** route
 state and exit IP.
 
-## Known gap
+## Android
 
-The native Android app under `android/` (Kotlin, separate from the Tauri
-desktop app) has **not** been migrated yet: it still carries the upstream
-VPN code (`TunnelManager.kt`, `WgConf.kt`, `VpnState.kt`). The desktop app
-(Windows / macOS / Linux) is the per-account-proxy build described above.
-Android parity is a follow-up.
+The native Android app (`android/`, Kotlin) follows the same model: every
+account can have its own proxy. Because Android's WebView proxy override
+(`ProxyController`) is process-wide and cannot carry credentials, each
+proxied account gets a loopback forwarder (`LocalProxyServer`, HTTP CONNECT
+to the account's HTTP/SOCKS5 proxy with auth) and the WebView is pointed at
+it; only the active account's page stays alive while a proxy is set. The
+exit IP is verified through the proxy (fail-closed) before the page loads
+and re-checked every ~60 s. The VPN code (`TunnelManager`, `WgConf`,
+`VpnState`, the WireGuard dependency and its service) was removed.
 
 ## Download
 
