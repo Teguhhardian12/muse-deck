@@ -199,6 +199,7 @@ class MainActivity : AppCompatActivity() {
     private var activeAvatar: TextView? = null
     private lateinit var activeAccountLabel: TextView
     private var routeChip: TextView? = null
+    private lateinit var proxySwitch: SwitchCompat
     private var bellBadge: TextView? = null
     private var addAccountBtn: Button? = null
 
@@ -1397,7 +1398,7 @@ class MainActivity : AppCompatActivity() {
         }
         routeCard?.addView(routeCardTitle)
         statusText = label(
-            s("proxy mati", "proxy off"), 16f, bold = true
+            s("Proxy mati", "Proxy off"), 16f, bold = true
         ).apply {
             isSingleLine = false
             maxLines = 3
@@ -1421,7 +1422,34 @@ class MainActivity : AppCompatActivity() {
         routeCard?.addView(ipText)
         content.addView(routeCard)
 
-        content.addView(sectionTitle(s("Proxy akun ini", "This account's proxy")))
+        proxySwitch = SwitchCompat(this).apply {
+            setText(R.string.proxy_label)
+            textSize = 16f
+            setTextColor(ink)
+            setTypeface(typeface, Typeface.BOLD)
+            minHeight = dp(52)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+            contentDescription = s(
+                "Saklar proxy akun ini. Nyalakan untuk memakai proxy, " +
+                    "matikan untuk koneksi biasa.",
+                "This account's proxy switch. Turn on to use the proxy, " +
+                    "off for a normal connection."
+            )
+            setOnCheckedChangeListener { _, checked ->
+                val account = activeAccount() ?: return@setOnCheckedChangeListener
+                if (checked == (account.proxy != null)) return@setOnCheckedChangeListener
+                if (checked) {
+                    if (account.proxy == null) proxyDialog() else applyActiveRoute(true)
+                } else {
+                    clearActiveProxy()
+                }
+            }
+        }
+        content.addView(proxySwitch)
         content.addView(menuRow(
             s("Atur proxy akun ini…", "Set this account's proxy…")
         ) { proxyDialog() })
@@ -1431,13 +1459,12 @@ class MainActivity : AppCompatActivity() {
         content.addView(
             label(
                 s(
-                    "Tiap akun bisa punya proxy HTTP/SOCKS5 sendiri. " +
-                        "Hanya akun aktif yang disimpan hidup saat ber-proxy; " +
-                        "akun lain ditutup dan dimuat ulang saat kembali.",
-                    "Each account can have its own HTTP/SOCKS5 proxy. While " +
-                        "a proxy is set only the active account's page is " +
-                        "kept alive; other accounts are closed and " +
-                        "reloaded when you return."
+                    "Tiap akun bisa punya proxy HTTP/SOCKS5 sendiri. Saat ber-proxy " +
+                        "hanya akun aktif yang disimpan hidup; akun lain ditutup " +
+                        "dan dimuat ulang saat kembali.",
+                    "Each account can have its own HTTP/SOCKS5 proxy. While a " +
+                        "proxy is set only the active account's page stays alive; " +
+                        "other accounts are closed and reloaded when you return."
                 ),
                 12f, color = inkSecondary
             ).apply { setPadding(dp(4), dp(10), dp(4), 0) }
@@ -3901,8 +3928,8 @@ class MainActivity : AppCompatActivity() {
                 state.blocked ->
                     s("✓ Trafik akun diblokir (fail-closed), tidak ada yang bocor.",
                         "✓ Account traffic is blocked (fail-closed), nothing leaks.")
-                else -> s("proxy mati: website melihat IP asli HP.",
-                        "proxy off: websites see the phone's real IP.")
+                else -> s("Proxy mati: website melihat IP asli HP.",
+                        "Proxy off: websites see the phone's real IP.")
             }
             val text = buildString {
                 appendLine(s("Status: $statusLabel", "Status: $statusLabel"))
@@ -7958,6 +7985,10 @@ class MainActivity : AppCompatActivity() {
             state.exitIp != null && state.status == ProxyStatus.CONNECTED -> "IP: ${state.exitIp}"
             state.status == ProxyStatus.CONNECTING -> s("IP: memeriksa…", "IP: checking…")
             else -> "IP: —"
+        }
+        if (::proxySwitch.isInitialized) {
+            val on = activeAccount()?.proxy != null
+            if (proxySwitch.isChecked != on) proxySwitch.isChecked = on
         }
         if (currentTab == DeckTab.PRIVACY) refreshPrivacy()
         if (currentTab == DeckTab.ACCOUNTS) refreshHub()
