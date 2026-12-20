@@ -26,7 +26,7 @@ android {
         applicationId = "com.musedeck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 17
+        versionCode = 18
         versionName = "0.4.0-fork"
     }
 
@@ -75,7 +75,8 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
-        // Java 8+ API desugaring keeps them working on minSdk 26 devices.
+        // The WireGuard tunnel library uses Java 8+ APIs; desugaring keeps
+        // them working on minSdk 26 devices.
         isCoreLibraryDesugaringEnabled = true
     }
     kotlinOptions {
@@ -100,6 +101,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    // Drawer menu kiri (☰): geser tepi, ketuk luar untuk menutup.
+    implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.webkit:webkit:1.12.1")
     // Cek pembaruan berkala + notifikasi sopan (opt-in pengguna).
     implementation("androidx.work:work-runtime-ktx:2.9.1")

@@ -56,7 +56,9 @@ state and exit IP.
 
 ## Android
 
-The native Android app (`android/`, Kotlin) follows the same model: every
+The native Android app (`android/`, Kotlin) is based on the released
+v0.3.7 drawer UI (the upstream `main` branch had replaced it with an
+unreleased 5-tab shell). It follows the same proxy model: every
 account can have its own proxy. Because Android's WebView proxy override
 (`ProxyController`) is process-wide and cannot carry credentials, each
 proxied account gets a loopback forwarder (`LocalProxyServer`, HTTP CONNECT

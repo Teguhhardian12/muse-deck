@@ -30,9 +30,7 @@ object ExternalLinks {
 
     fun isInAppHost(host: String?): Boolean {
         if (host == null) return false
-        // "muse.ai." (titik akar FQDN) adalah host yang sama; tanpa
-        // ini tautan internal terlempar ke browser sistem.
-        val h = host.lowercase().trimEnd('.')
+        val h = host.lowercase()
         return IN_APP_HOSTS.any { h == it || h.endsWith(".$it") }
     }
 
@@ -43,8 +41,7 @@ object ExternalLinks {
         } catch (e: Exception) {
             return null
         }
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "http" && scheme != "https") return null
+        if (uri.scheme != "http" && uri.scheme != "https") return null
         if (isInAppHost(uri.host)) return null
         if (uri.host == null) return null
         return raw
@@ -52,17 +49,6 @@ object ExternalLinks {
 
     fun isSignalPath(path: String?): Boolean =
         path?.startsWith(SIGNAL_PREFIX) == true
-
-    /**
-     * Sinyal tautan eksternal hanya boleh membuka browser sistem
-     * bila berasal dari halaman dalam-aplikasi (muse.ai/login)
-     * atau dari ketukan pengguna sungguhan. Halaman luar yang
-     * kebetulan termuat di WebView akun (redirect otomatis) tidak
-     * boleh melempar pengguna ke situs sembarang tanpa ketukan
-     * hanya dengan menavigasi ke path sinyal.
-     */
-    fun shouldOpenSignal(sourceHost: String?, hasGesture: Boolean): Boolean =
-        isInAppHost(sourceHost) || hasGesture
 
     /** Decode a signal path back into the validated external URL. */
     fun parseSignal(path: String?): String? {
@@ -88,7 +74,7 @@ object ExternalLinks {
     try {
       var u = new URL(raw, location.href);
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
-      var host = u.hostname.toLowerCase().replace(/\.+$/, '');
+      var host = u.hostname.toLowerCase();
       for (var i = 0; i < IN_APP.length; i++) {
         if (host === IN_APP[i] || host.endsWith('.' + IN_APP[i])) return null;
       }
@@ -99,24 +85,11 @@ object ExternalLinks {
     location.assign('/__muse-deck-external/' + encodeURIComponent(href));
   }
   document.addEventListener('click', function (event) {
-    // Klik biasa, Ctrl/Cmd-klik, dan Shift-klik sama-sama tautan
-    // keluar: jangan biarkan WebView membukanya di dalam akun.
     if (event.defaultPrevented || event.button !== 0) return;
     var node = event.target;
     while (node && node.tagName !== 'A') node = node.parentElement;
     if (!node || !node.href) return;
     if (node.hasAttribute('download')) return;
-    var href = isExternal(node.href);
-    if (!href) return;
-    event.preventDefault();
-    event.stopPropagation();
-    signal(href);
-  }, true);
-  document.addEventListener('auxclick', function (event) {
-    if (event.defaultPrevented || event.button !== 1) return;
-    var node = event.target;
-    while (node && node.tagName !== 'A') node = node.parentElement;
-    if (!node || !node.href || node.hasAttribute('download')) return;
     var href = isExternal(node.href);
     if (!href) return;
     event.preventDefault();

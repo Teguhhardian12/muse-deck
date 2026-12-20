@@ -1,9 +1,7 @@
 package com.musedeck.app
 
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DownloadFilesTest {
@@ -112,62 +110,10 @@ class DownloadFilesTest {
     }
 
     @Test
-    fun aliasExtensionHasOwnMimeAndLongNameKeepsExtension() {
-        // report.docx (zip) tidak boleh jadi report.docx.zip:
-        // MIME mengikuti ekstensi yang dipertahankan.
-        assertEquals(
-            "application/vnd.openxmlformats-officedocument" +
-                ".wordprocessingml.document",
-            extToMime("docx")
-        )
-        val long = "a".repeat(140) + ".png"
-        val safe = safeDownloadFileName(long)
-        assertEquals(120, safe.length)
-        assertTrue(safe.endsWith(".png"))
-        assertEquals(
-            "foto é.png",
-            contentDispositionFileName(
-                "attachment; filename*=UTF-8'en'foto%20%C3%A9.png"
-            )
-        )
-    }
-
-    @Test
     fun sniffKinds() {
         assertEquals("png", sniffDownload(png)?.ext)
         assertEquals("jpg", sniffDownload(jpg)?.ext)
         assertEquals("mp4", sniffDownload(mp4)?.ext)
         assertNull(sniffDownload(byteArrayOf(9, 9, 9)))
-    }
-
-    @Test
-    fun blobIntegrityAndRedirectDowngrade() {
-        assertTrue(blobDownloadComplete(1000, 1000, 4, 4))
-        assertTrue(blobDownloadComplete(0, 0, 0, 0))
-        // Chunk hilang / byte kurang: bukan file utuh.
-        assertFalse(blobDownloadComplete(999, 1000, 4, 4))
-        assertFalse(blobDownloadComplete(1000, 1000, 3, 4))
-        assertFalse(blobDownloadComplete(1000, -1, 4, 4))
-
-        assertTrue(
-            isRedirectDowngrade(
-                "https://muse.ai/f", "http://muse.ai/f"
-            )
-        )
-        assertTrue(
-            isRedirectDowngrade(
-                "https://muse.ai/f", "ftp://muse.ai/f"
-            )
-        )
-        assertFalse(
-            isRedirectDowngrade(
-                "https://muse.ai/f", "https://cdn.example/f"
-            )
-        )
-        assertFalse(
-            isRedirectDowngrade(
-                "http://example.com/f", "https://example.com/f"
-            )
-        )
     }
 }

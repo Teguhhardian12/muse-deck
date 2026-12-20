@@ -25,8 +25,6 @@ data class Account(
     var sessionStatus: SessionStatus = SessionStatus.NOT_OPENED,
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
     var sleeping: Boolean = false,
-    /** Pin: selalu di atas daftar hub akun. */
-    var pinned: Boolean = false,
     /** Proxy upstream akun ini. null = langsung (tanpa proxy). */
     var proxy: AccountProxy? = null
 )
@@ -35,10 +33,9 @@ data class Account(
  * Penyimpanan lokal Muse Deck Android.
  *
  * - Daftar akun + keadaan terakhir: SharedPreferences (tanpa rahasia;
- *   proxy hanya type/host/port/username).
+ *   proxy hanya jenis/host/port/username).
  * - Password proxy + cookie sesi impor: file terenkripsi AES-GCM di
- *   filesDir/proxies/ dan filesDir/cookies/, kunci di Android Keystore
- *   (tidak bisa diekspor dari perangkat).
+ *   filesDir/proxies/ dan filesDir/cookies/, kunci di Android Keystore.
  * - Password tidak pernah masuk SharedPreferences, log, atau UI.
  */
 class Store(context: Context) {
@@ -52,33 +49,22 @@ class Store(context: Context) {
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return mutableListOf()
         return try {
             val arr = JSONArray(raw)
-            // Satu entri rusak dilewati, bukan membuang semua akun:
-            // daftar kosong akan ditimpa akun bawaan dan akun lain
-            // hilang permanen.
-            val result = mutableListOf<Account>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", "")
-                if (id.isBlank() || result.any { it.id == id }) continue
-                result.add(
-                    Account(
-                        id,
-                        sanitizeName(o.optString("name"), "Akun"),
-                        // Email rusak/tidak dikenal dibuang, bukan ditebak.
-                        normalizeEmail(o.optString("email", "")) ?: "",
-                        o.optBoolean("emailAutofill", true),
-                        o.optLong("lastActiveMs", 0L),
-                        SessionStatus.entries.firstOrNull {
-                            it.name == o.optString("sessionStatus", "")
-                        } ?: SessionStatus.NOT_OPENED,
-                        o.optBoolean("sleeping", false),
-                        // Data lama tanpa field pin = belum di-pin.
-                        o.optBoolean("pinned", false),
-                        parseAccountProxy(o)
-                    )
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                Account(
+                    o.getString("id"),
+                    sanitizeName(o.optString("name"), "Akun"),
+                    // Email rusak/tidak dikenal dibuang, bukan ditebak.
+                    normalizeEmail(o.optString("email", "")) ?: "",
+                    o.optBoolean("emailAutofill", true),
+                    o.optLong("lastActiveMs", 0L),
+                    SessionStatus.entries.firstOrNull {
+                        it.name == o.optString("sessionStatus", "")
+                    } ?: SessionStatus.NOT_OPENED,
+                    o.optBoolean("sleeping", false),
+                    parseAccountProxy(o)
                 )
             }
-            result
         } catch (e: Exception) {
             mutableListOf()
         }
@@ -105,7 +91,6 @@ class Store(context: Context) {
                     .put("lastActiveMs", a.lastActiveMs)
                     .put("sessionStatus", a.sessionStatus.name)
                     .put("sleeping", a.sleeping)
-                    .put("pinned", a.pinned)
                     .apply {
                         val px = a.proxy
                         if (px != null) {
@@ -117,12 +102,12 @@ class Store(context: Context) {
                     }
             )
         }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
+        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
     }
 
     var activeAccountId: String?
         get() = prefs.getString(KEY_ACTIVE_ACCOUNT, null)
-        set(value) { prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).commit() }
+        set(value) = prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).apply()
 
     // ---------- cookie sesi impor (terenkripsi per akun) ----------
     // Nilai cookie tidak pernah ke SharedPreferences/log/UI. File
@@ -133,29 +118,14 @@ class Store(context: Context) {
         return File(cookiesDir, "$safe.enc")
     }
 
-    /**
-     * Tulis file rahasia secara atomik: tulis ke file sementara lalu
-     * rename. Aplikasi yang mati di tengah writeText lama bisa
-     * meninggalkan blob terpotong yang gagal dekripsi selamanya.
-     */
-    private fun writeSecretFile(file: File, blob: String) {
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(blob)
-        tmp.setReadable(false, false)
-        tmp.setReadable(true, true)
-        tmp.setWritable(false, false)
-        tmp.setWritable(true, true)
-        if (!tmp.renameTo(file)) {
-            // Rename lintas filesystem tidak terjadi di filesDir yang
-            // sama; fallback tulis langsung daripada gagal total.
-            file.writeText(blob)
-            tmp.delete()
-        }
-    }
-
     fun saveAccountCookies(accountId: String, cookies: List<ImportedCookie>) {
         val blob = Crypto.encrypt(keystoreKey(), serializeCookies(cookies))
-        writeSecretFile(cookieFile(accountId), blob)
+        val file = cookieFile(accountId)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     /** Cookie tersimpan akun ini; kosong bila tidak ada/rusak. */
@@ -184,7 +154,12 @@ class Store(context: Context) {
 
     fun saveAccountProxyPassword(accountId: String, password: String) {
         val blob = Crypto.encrypt(keystoreKey(), password)
-        writeSecretFile(proxyFile(accountId), blob)
+        val file = proxyFile(accountId)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     /** Password proxy akun ini; null bila tidak ada / tidak bisa dibuka. */
@@ -212,14 +187,12 @@ class Store(context: Context) {
             langMode = parseMode(prefs.getString(KEY_LANG_MODE, null)),
             langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG"
         )
-        set(value) {
-            prefs.edit()
+        set(value) = prefs.edit()
             .putString(KEY_TZ_MODE, value.tzMode.name)
             .putString(KEY_TZ_CUSTOM, value.tzCustom)
             .putString(KEY_LANG_MODE, value.langMode.name)
             .putString(KEY_LANG_CUSTOM, value.langCustom)
-            .commit()
-        }
+            .apply()
 
     private fun parseMode(raw: String?): IsolationMode =
         IsolationMode.entries.firstOrNull { it.name == raw } ?: IsolationMode.AUTO
@@ -273,12 +246,12 @@ class Store(context: Context) {
     // privacy isolation di atas. Null = belum memilih (default sistem).
     var uiLanguageRaw: String?
         get() = prefs.getString(KEY_UI_LANGUAGE, null)
-        set(value) { prefs.edit().putString(KEY_UI_LANGUAGE, value).commit() }
+        set(value) = prefs.edit().putString(KEY_UI_LANGUAGE, value).apply()
 
     /** Tour selesai atau dilewati; tidak ditampilkan paksa lagi. */
     var onboardingTourDone: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
-        set(value) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).commit() }
+        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
 
     /**
      * True bila sudah ada data dari pemakaian sebelumnya (pengguna lama
@@ -289,10 +262,6 @@ class Store(context: Context) {
         prefs.contains(KEY_ACCOUNTS) || prefs.contains(KEY_PROFILES) ||
             prefs.contains(KEY_VPN_DESIRED) || prefs.contains(KEY_TZ_MODE) ||
             prefs.contains(KEY_LANG_MODE) ||
-            prefs.contains(KEY_UI_LANGUAGE) ||
-            prefs.contains(KEY_ONBOARDING_DONE) ||
-            prefs.contains(KEY_DOWNLOAD_TREE) ||
-            prefs.contains(KEY_RECENT_DOWNLOADS) ||
             prefs.all.keys.any { isMediaPermissionKey(it) }
 
     // ---------- pembaruan ----------
@@ -346,14 +315,10 @@ class Store(context: Context) {
             ?: return emptyList()
         return try {
             val arr = org.json.JSONArray(raw)
-            // Satu entri rusak dilewati, bukan membuang seluruh
-            // riwayat unduhan.
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val name = o.optString("name")
-                if (name.isEmpty()) return@mapNotNull null
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
                 RecentDownload(
-                    name, o.optString("loc"),
+                    o.optString("name"), o.optString("loc"),
                     o.optString("uri").ifEmpty { null },
                     o.optString("mime").ifEmpty { null },
                     o.optLong("at")
@@ -390,81 +355,10 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
 
-    /** Suara notifikasi peristiwa. Bawaan menyala; pilihan eksplisit user menang. */
+    /** Suara notifikasi peristiwa. Bawaan mati (senyap). */
     var notifySound: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, true)
+        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, false)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
-
-    /**
-     * Notifikasi radar agent: selesai / diduga macet / menunggu
-     * persetujuan. Bawaan menyala (tetap butuh izin notifikasi
-     * Android); ketuk notifikasi hanya membuka akunnya —
-     * persetujuan tidak pernah bisa diklik dari notifikasi.
-     */
-    var notifyAgentEvents: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_AGENT, true)
-        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
-
-    // ---------- hub akun + tour "Yang baru" ----------
-    // Baris hub hanya ultra-compact: tidak ada preferensi
-    // kepadatan. Kunci lama "hubDensity" di prefs pengguna
-    // lama dibiarkan yatim (tidak dibaca lagi, tidak berbahaya).
-
-    /** Urutan daftar hub terpilih, awet restart. */
-    var hubSortRaw: String?
-        get() = prefs.getString(KEY_HUB_SORT, null)
-        set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
-
-    /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
-    var whatsNewSeenVersion: String?
-        get() = prefs.getString(KEY_WHATS_NEW_SEEN, null)
-        set(value) {
-            prefs.edit().putString(KEY_WHATS_NEW_SEEN, value).commit()
-        }
-
-    /**
-     * Log aktivitas hub (maks [ACTIVITY_LOG_CAP]): nama akun +
-     * jenis peristiwa + waktu saja. Tanpa isi chat/URL/rahasia.
-     */
-    fun activityLog(): List<ActivityEntry> {
-        val raw = prefs.getString(KEY_ACTIVITY_LOG, null)
-            ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val kind = ActivityKind.entries.firstOrNull {
-                    it.name == o.optString("kind", "")
-                } ?: return@mapNotNull null
-                val name = o.optString("name")
-                if (name.isEmpty()) return@mapNotNull null
-                ActivityEntry(
-                    atMs = o.optLong("at"),
-                    accountId = o.optString("id"),
-                    accountName = name,
-                    kind = kind,
-                    count = o.optInt("count", 1).coerceAtLeast(1)
-                )
-            }.take(ACTIVITY_LOG_CAP)
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-
-    fun saveActivityLog(log: List<ActivityEntry>) {
-        val arr = JSONArray()
-        for (entry in log.take(ACTIVITY_LOG_CAP)) {
-            arr.put(
-                JSONObject()
-                    .put("at", entry.atMs)
-                    .put("id", entry.accountId)
-                    .put("name", entry.accountName)
-                    .put("kind", entry.kind.name)
-                    .put("count", entry.count)
-            )
-        }
-        prefs.edit().putString(KEY_ACTIVITY_LOG, arr.toString()).apply()
-    }
 
     private fun keystoreKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -507,10 +401,6 @@ class Store(context: Context) {
         private const val KEY_NOTIFY_VPN = "notifyVpnEvents"
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
-        private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
-        private const val KEY_HUB_SORT = "hubSort"
-        private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
-        private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
     }
 }

@@ -17,46 +17,9 @@ object IpProbe {
         "https://api64.ipify.org",
         "https://icanhazip.com"
     )
-    /** Literal IPv4/IPv6 yang benar-benar sah, bukan sekadar mirip. */
-    fun isValidIpLiteral(value: String): Boolean {
-        val v = value.trim()
-        if (v.contains(':')) {
-            val halves = v.split("::")
-            if (halves.size > 2) return false
-            fun count(part: String): Int? {
-                if (part.isEmpty()) return 0
-                var n = 0
-                val groups = part.split(":")
-                for ((i, g) in groups.withIndex()) {
-                    when {
-                        g.matches(Regex("^[0-9a-fA-F]{1,4}$")) -> n += 1
-                        i == groups.lastIndex && isValidIpLiteral(g) -> n += 2
-                        else -> return null
-                    }
-                }
-                return n
-            }
-            return if (halves.size == 2) {
-                val l = count(halves[0]) ?: return false
-                val r = count(halves[1]) ?: return false
-                l + r < 8
-            } else {
-                count(v) == 8
-            }
-        }
-        val parts = v.split(".")
-        return parts.size == 4 && parts.all { p ->
-            p.matches(Regex("^\\d{1,3}$")) && p.toInt() <= 255 &&
-                (p.length == 1 || !p.startsWith("0"))
-        }
-    }
+    private val IP_RE = Regex("^[0-9a-fA-F:.]{3,45}$")
 
-    /**
-     * Panggil dari thread latar. Null bila semua endpoint gagal.
-     * [shouldContinue] dicek di antara endpoint: pemanggil yang
-     * generasinya sudah basi (toggle VPN cepat) tidak perlu
-     * menunggu tiga endpoint timeout berurutan.
-     */
+    /** Panggil dari thread latar. Null bila semua endpoint gagal. */
     fun fetchPublicIp(
         timeoutMs: Int = 8_000,
         proxy: java.net.Proxy? = null,
@@ -65,26 +28,18 @@ object IpProbe {
         for (endpoint in ENDPOINTS) {
             if (!shouldContinue()) return null
             try {
-                val raw = URL(endpoint).openConnection()
-                val conn = (if (proxy != null) URL(endpoint).openConnection(proxy) else raw)
-                    as HttpURLConnection
+                val conn = (if (proxy != null) {
+                    URL(endpoint).openConnection(proxy)
+                } else {
+                    URL(endpoint).openConnection()
+                }) as HttpURLConnection
                 conn.connectTimeout = timeoutMs
                 conn.readTimeout = timeoutMs
                 conn.instanceFollowRedirects = true
                 conn.setRequestProperty("User-Agent", "MuseDeck")
                 conn.inputStream.bufferedReader().use { reader ->
-                    // IP literal paling panjang 45 karakter; badan
-                    // raksasa dari endpoint rusak/berbahaya tidak
-                    // dimuat seluruhnya ke memori.
-                    val buf = CharArray(128)
-                    var count = 0
-                    while (count < buf.size) {
-                        val read = reader.read(buf, count, buf.size - count)
-                        if (read < 0) break
-                        count += read
-                    }
-                    val body = String(buf, 0, count).trim()
-                    if (isValidIpLiteral(body)) return body
+                    val body = reader.readText().trim()
+                    if (IP_RE.matches(body)) return body
                 }
             } catch (e: Exception) {
                 // Coba endpoint cadangan berikutnya.
