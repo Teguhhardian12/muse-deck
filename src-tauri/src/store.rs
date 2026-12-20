@@ -1,8 +1,9 @@
-//! Persistent state and the encrypted profile vault.
+//! Persistent state and the encrypted secrets vault.
 //!
-//! `state.json` holds accounts, VPN profile metadata, and preferences —
-//! never secrets. `vault.json` holds imported `.conf` texts and the manual
-//! proxy password, encrypted with AES-256-GCM using a random key kept in
+//! `state.json` holds accounts (each with its per-account proxy settings —
+//! never a password) and preferences. `vault.json` holds per-account proxy
+//! passwords and imported session cookies, encrypted with AES-256-GCM
+//! using a random key kept in
 //! the OS keychain (Windows Credential Manager / macOS Keychain / Linux
 //! Secret Service, via the `keyring` crate's platform store features —
 //! without those features keyring silently uses an in-memory mock and
@@ -24,11 +25,59 @@
 
 use crate::isolation::IsolationSettings;
 use crate::media::MediaPermission;
-use crate::route::RoutePref;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// One account's upstream proxy (HTTP CONNECT or SOCKS5). The
+/// password is never stored here: it lives in the encrypted vault
+/// under the key from `proxy_password_key(account_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProxy {
+    /// "http" | "socks5"
+    pub kind: String,
+    pub host: String,
+    pub port: u16,
+    /// Empty = no authentication.
+    #[serde(default)]
+    pub username: String,
+}
+
+/// Vault key holding one account's proxy password.
+pub fn proxy_password_key(account_id: &str) -> String {
+    format!("proxy:{account_id}")
+}
+
+/// Trim and bound a user-visible account name: control characters and
+/// path-hostile characters become spaces, whitespace collapses, length
+/// is capped at 40 chars, and an empty result falls back.
+pub fn sanitize_name(name: &str, fallback: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut s = s;
+    while s.contains("..") {
+        s = s.replace("..", " ");
+    }
+    let mut s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() > 40 {
+        s = s.chars().take(40).collect::<String>().trim().to_string();
+    }
+    if s.is_empty() {
+        fallback.to_string()
+    } else {
+        s
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,48 +115,10 @@ pub struct Account {
     /// Absent in older state files: unpinned.
     #[serde(default)]
     pub pinned: bool,
-}
-
-/// Metadata for an optional alternative-route profile (VLESS/VMess
-/// link or SSH tunnel). The secret half (link text, password, private
-/// key) lives in the encrypted vault under the same id; this struct
-/// is safe to show in the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AltProfileMeta {
-    pub id: String,
-    pub name: String,
-    /// "vless" | "vmess" | "ssh"
-    pub kind: String,
-    pub host: String,
-    pub port: u16,
-    /// Non-secret one-liner, e.g. "VLESS · WebSocket + TLS" or
-    /// "SSH · user@vps.example.com".
-    pub summary: String,
-    /// Hash of the stored secret, for duplicate detection.
+    /// Per-account upstream proxy. None = no proxy (the account's
+    /// local forwarder runs in Direct mode).
     #[serde(default)]
-    pub config_hash: Option<String>,
-    /// SSH only: login username (not a secret).
-    #[serde(default)]
-    pub username: Option<String>,
-    /// SSH only: trusted host-key fingerprint (TOFU). None until the
-    /// first successful connection records it.
-    #[serde(default)]
-    pub host_key_fingerprint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VpnProfileMeta {
-    pub id: String,
-    pub name: String,
-    pub provider: String,
-    pub endpoint_host: String,
-    pub endpoint_port: u16,
-    /// Hash of the imported config text, for duplicate detection.
-    /// Absent in state written by v0.1.3 and earlier.
-    #[serde(default)]
-    pub config_hash: Option<String>,
+    pub proxy: Option<AccountProxy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,9 +126,6 @@ pub struct VpnProfileMeta {
 pub struct State {
     pub accounts: Vec<Account>,
     pub active_account_id: Option<String>,
-    pub profiles: Vec<VpnProfileMeta>,
-    pub selected_profile_id: Option<String>,
-    pub route: RoutePref,
     pub theme: String, // "auto" | "light" | "dark"
     /// Privacy isolation (timezone/language/geolocation/WebRTC).
     /// Absent in older state files: defaults apply.
@@ -133,10 +141,6 @@ pub struct State {
     /// default off so closing the window behaves as expected).
     #[serde(default)]
     pub close_to_tray: bool,
-    /// Global hotkey that toggles the VPN: "ctrl+alt+v" |
-    /// "ctrl+shift+v" | "alt+v" | "off".
-    #[serde(default = "default_hotkey")]
-    pub hotkey: String,
     /// Optional app lock (off by default). Only the Argon2id PHC
     /// hash is stored, never the password.
     #[serde(default)]
@@ -172,11 +176,6 @@ pub struct State {
     /// an existing user, who must never be forced through it.
     #[serde(default)]
     pub onboarded: Option<bool>,
-    /// Optional alternative-route profiles (VLESS/VMess/SSH). The
-    /// default route stays WireGuard; these only exist when the user
-    /// adds them under "Other route options".
-    #[serde(default)]
-    pub alt_profiles: Vec<AltProfileMeta>,
     /// Update version the user chose to skip ("Skip this version").
     /// A newer release than this is offered again; a manual check
     /// always shows the result.
@@ -300,10 +299,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_hotkey() -> String {
-    "ctrl+alt+v".to_string()
-}
-
 fn default_zoom() -> f64 {
     1.0
 }
@@ -313,15 +308,11 @@ impl Default for State {
         State {
             accounts: Vec::new(),
             active_account_id: None,
-            profiles: Vec::new(),
-            selected_profile_id: None,
-            route: RoutePref::Direct,
             theme: "auto".to_string(),
             isolation: IsolationSettings::default(),
             zoom: 1.0,
             check_updates: true,
             close_to_tray: false,
-            hotkey: default_hotkey(),
             lock_enabled: false,
             lock_hash: None,
             auto_lock_minutes: 0,
@@ -330,7 +321,6 @@ impl Default for State {
             tour_done: false,
             whats_new_seen_version: None,
             onboarded: None,
-            alt_profiles: Vec::new(),
             skipped_update_version: None,
             download_dir: None,
             notifications_enabled: true,
@@ -390,7 +380,6 @@ pub enum VaultEntryStatus {
     Undecryptable,
 }
 
-pub const MANUAL_PASSWORD_KEY: &str = "__manual_proxy_password";
 const KEYRING_SERVICE: &str = "muse-deck";
 const KEYRING_USER: &str = "vault-key";
 
@@ -732,12 +721,6 @@ impl Store {
         }
     }
 
-    /// A profile needs re-import when its stored config is missing or
-    /// cannot be decrypted with the current keychain key.
-    pub fn profile_needs_reimport(&self, profile_id: &str) -> bool {
-        self.vault_entry_status(profile_id) != VaultEntryStatus::Ok
-    }
-
     pub fn vault_remove(&mut self, key: &str) -> Result<(), String> {
         let previous = self.vault.entries.remove(key);
         match self.save_vault() {
@@ -811,10 +794,6 @@ impl Store {
         self.dir
             .join("profiles")
             .join(safe_id_component(account_id))
-    }
-
-    pub fn runtime_dir(&self) -> PathBuf {
-        self.dir.join("runtime")
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -894,9 +873,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_state_with_profile_still_loads() {
-        // Exact state.json shape written by v0.1.0-v0.1.2: an update
-        // must never lose the imported VPN profile.
+    fn legacy_vpn_era_state_still_loads() {
+        // Exact state.json shape written by the VPN-era versions: an
+        // update to the per-account-proxy layout must keep accounts
+        // and silently drop the removed VPN fields (profiles, route,
+        // selectedProfileId, altProfiles, hotkey).
         let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -907,15 +888,15 @@ mod tests {
               "profiles": [{"id":"p1","name":"SG","provider":"windscribe","endpointHost":"example.invalid","endpointPort":443}],
               "selectedProfileId": "p1",
               "route": {"kind":"vpn"},
+              "hotkey": "ctrl+alt+v",
+              "altProfiles": [],
               "theme": "auto"
             }"#,
         )
         .unwrap();
         let store = Store::load(dir.clone());
-        assert_eq!(store.state.profiles.len(), 1);
-        assert_eq!(store.state.profiles[0].name, "SG");
-        assert_eq!(store.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(store.state.accounts.len(), 1);
+        assert_eq!(store.state.accounts[0].proxy, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -958,21 +939,22 @@ mod tests {
     fn saved_state_survives_reload() {
         let dir = std::env::temp_dir().join(format!("muse-deck-test-{}", uuid::Uuid::new_v4()));
         let mut store = Store::load(dir.clone());
-        store.state.profiles.push(VpnProfileMeta {
-            id: "p1".into(),
-            name: "SG".into(),
-            provider: "windscribe".into(),
-            endpoint_host: "example.invalid".into(),
-            endpoint_port: 443,
-            config_hash: None,
+        store.state.accounts.push(account("a1"));
+        store.state.accounts[0].proxy = Some(AccountProxy {
+            kind: "socks5".into(),
+            host: "proxy.example.invalid".into(),
+            port: 1080,
+            username: "u".into(),
         });
-        store.state.selected_profile_id = Some("p1".into());
         store.save_state().unwrap();
         // Save again over the existing file (the Windows rename path).
         store.state.theme = "dark".into();
         store.save_state().unwrap();
         let reloaded = Store::load(dir.clone());
-        assert_eq!(reloaded.state.profiles.len(), 1);
+        let proxy = reloaded.state.accounts[0].proxy.as_ref().unwrap();
+        assert_eq!(proxy.host, "proxy.example.invalid");
+        assert_eq!(proxy.port, 1080);
+        assert_eq!(proxy.kind, "socks5");
         assert_eq!(reloaded.state.theme, "dark");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1032,7 +1014,9 @@ mod tests {
             store
                 .vault_put("p1", "[Interface]\nPrivateKey = secret")
                 .unwrap();
-            store.vault_put(MANUAL_PASSWORD_KEY, "hunter2").unwrap();
+            store
+                .vault_put(&proxy_password_key("a1"), "hunter2")
+                .unwrap();
         }
         // Restart twice: same keychain, fresh Store each time.
         for _ in 0..2 {
@@ -1042,10 +1026,12 @@ mod tests {
                 Some("[Interface]\nPrivateKey = secret")
             );
             assert_eq!(
-                store.vault_get(MANUAL_PASSWORD_KEY).unwrap().as_deref(),
+                store
+                    .vault_get(&proxy_password_key("a1"))
+                    .unwrap()
+                    .as_deref(),
                 Some("hunter2")
             );
-            assert!(!store.profile_needs_reimport("p1"));
         }
         // The file on disk must not contain the plaintext.
         let raw = std::fs::read_to_string(dir.join("vault.json")).unwrap();
@@ -1077,7 +1063,6 @@ mod tests {
             store.vault_entry_status("p1"),
             VaultEntryStatus::Undecryptable
         );
-        assert!(store.profile_needs_reimport("p1"));
         assert!(store.vault_get("p1").is_err());
         // Re-import overwrites the dead entry; restart keeps working.
         store
@@ -1089,7 +1074,6 @@ mod tests {
             store.vault_get("p1").unwrap().as_deref(),
             Some("[Interface]\nPrivateKey = new")
         );
-        assert!(!store.profile_needs_reimport("p1"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1197,12 +1181,21 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            proxy: None,
         });
-        state.route = RoutePref::Vpn;
+        state.accounts[0].proxy = Some(AccountProxy {
+            kind: "http".into(),
+            host: "10.0.0.5".into(),
+            port: 8080,
+            username: String::new(),
+        });
         let text = serde_json::to_string(&state).unwrap();
         let back: State = serde_json::from_str(&text).unwrap();
         assert_eq!(back.accounts[0].name, "Work");
-        assert_eq!(back.route, RoutePref::Vpn);
+        let proxy = back.accounts[0].proxy.as_ref().unwrap();
+        assert_eq!(proxy.kind, "http");
+        assert_eq!(proxy.host, "10.0.0.5");
+        assert_eq!(proxy.port, 8080);
     }
 
     fn account(id: &str) -> Account {
@@ -1216,6 +1209,7 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
+            proxy: None,
         }
     }
 

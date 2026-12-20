@@ -14,8 +14,6 @@
 //! which we deliberately do not spoof: inconsistent values are easier
 //! to detect than honest ones and can break sign-in.
 
-use crate::route::RoutePref;
-use crate::store::VpnProfileMeta;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,15 +388,14 @@ pub fn timezone_info(timezone: &str) -> Option<&'static Place> {
 /// they are structured codes and count as-is.
 const AMBIGUOUS_TOKENS: &[&str] = &["in", "it", "my", "no", "per", "sea", "mad", "ber", "del"];
 
-/// Detect the place a VPN profile points at, from its endpoint host
-/// first (structured provider hostname, e.g. "sin-17.example") and
-/// then its name ("SG - Laksa"). Tokens match on word boundaries so
-/// "single" does not hit Singapore. When several places match, the
-/// earliest mention wins — profile names put the exit first
-/// ("Amsterdam via Singapore"), and the old PLACES-order scan let
-/// Singapore beat every later-listed country regardless of the name.
-pub fn detect_place(profile: &VpnProfileMeta) -> Option<&'static Place> {
-    detect_in(&profile.endpoint_host, true).or_else(|| detect_in(&profile.name, false))
+/// Detect the place from an account's proxy hostname (structured
+/// provider hostname, e.g. "sg.decodo.com" / "sin-17.example").
+/// Tokens match on word boundaries so "single" does not hit
+/// Singapore. Nothing else is consulted: without a proxy host the
+/// Auto mode presents the neutral UTC + en-US pair, never the real
+/// system values.
+pub fn detect_place_from_host(host: &str) -> Option<&'static Place> {
+    detect_in(host, true)
 }
 
 fn detect_in(text: &str, structured: bool) -> Option<&'static Place> {
@@ -470,14 +467,7 @@ pub struct EffectiveIsolation {
     pub source: String,
 }
 
-pub fn effective(
-    settings: &IsolationSettings,
-    // The route no longer influences Auto presentation: the selected
-    // profile (or the neutral pair) applies on every route, so pages
-    // cannot observe a fingerprint change when the VPN toggles.
-    _route: &RoutePref,
-    selected_profile: Option<&VpnProfileMeta>,
-) -> EffectiveIsolation {
+pub fn effective(settings: &IsolationSettings, proxy_host: Option<&str>) -> EffectiveIsolation {
     let settings = settings.clone().sanitized();
     // Auto follows the *selected* VPN profile's country at all times,
     // including while the VPN is off / route is Direct. Presenting the
@@ -492,17 +482,17 @@ pub fn effective(
     // neutral built-in pair UTC + en-US until the user picks a
     // profile. System values appear only when the user explicitly
     // chooses System mode.
-    let (auto_place, auto_source): (Option<&Place>, String) = match selected_profile {
-        Some(profile) => match detect_place(profile) {
-            Some(place) => (Some(place), format!("Auto · {}", profile.name)),
+    let (auto_place, auto_source): (Option<&Place>, String) = match proxy_host {
+        Some(host) => match detect_place_from_host(host) {
+            Some(place) => (Some(place), format!("Auto · proxy {host}")),
             None => (
                 timezone_info("UTC"),
-                "Auto · profile location unknown, neutral UTC".to_string(),
+                "Auto · proxy location unknown, neutral UTC".to_string(),
             ),
         },
         None => (
             timezone_info("UTC"),
-            "Auto · no VPN profile yet, neutral UTC".to_string(),
+            "Auto · no proxy set, neutral UTC".to_string(),
         ),
     };
 
@@ -974,68 +964,25 @@ pub fn init_script(eff: &EffectiveIsolation) -> String {
 mod tests {
     use super::*;
 
-    fn profile(name: &str, host: &str) -> VpnProfileMeta {
-        VpnProfileMeta {
-            id: "p1".into(),
-            name: name.into(),
-            provider: "windscribe".into(),
-            endpoint_host: host.into(),
-            endpoint_port: 443,
-            config_hash: None,
-        }
-    }
-
     #[test]
-    fn detects_singapore_from_name_and_endpoint() {
+    fn detects_place_from_proxy_host_only() {
         assert_eq!(
-            detect_place(&profile("SG - Laksa", "sin-17.example.invalid"))
+            detect_place_from_host("sg.example.invalid")
                 .unwrap()
                 .timezone,
             "Asia/Singapore"
         );
         assert_eq!(
-            detect_place(&profile("My profile", "sg.example.invalid"))
+            detect_place_from_host("sin-17.example.invalid")
                 .unwrap()
                 .timezone,
             "Asia/Singapore"
         );
         // Word boundaries: "single" must not match "sin"/"sg".
-        assert!(detect_place(&profile("Single malt", "example.invalid")).is_none());
-    }
-
-    #[test]
-    fn detect_place_prefers_earliest_mention_and_ignores_prose_codes() {
-        // Earliest mention is the exit; PLACES order must not let
-        // Singapore win over a name that leads with Amsterdam.
+        assert!(detect_place_from_host("single.example.invalid").is_none());
+        assert!(detect_place_from_host("185.159.157.131").is_none());
         assert_eq!(
-            detect_place(&profile("Amsterdam via Singapore", "185.159.157.131"))
-                .unwrap()
-                .timezone,
-            "Europe/Amsterdam"
-        );
-        // Ambiguous English words in prose are not country codes.
-        assert_eq!(
-            detect_place(&profile("My VPN - Amsterdam", "185.159.157.131"))
-                .unwrap()
-                .timezone,
-            "Europe/Amsterdam"
-        );
-        assert_eq!(
-            detect_place(&profile("Log in - NL", "185.159.157.131"))
-                .unwrap()
-                .timezone,
-            "Europe/Amsterdam"
-        );
-        // Uppercase codes still count.
-        assert_eq!(
-            detect_place(&profile("NO-FREE#3", "185.159.157.131"))
-                .unwrap()
-                .timezone,
-            "Europe/Oslo"
-        );
-        // Structured endpoint host beats a misleading name.
-        assert_eq!(
-            detect_place(&profile("Singapore", "nl-ams.example.invalid"))
+            detect_place_from_host("nl-ams.example.invalid")
                 .unwrap()
                 .timezone,
             "Europe/Amsterdam"
@@ -1043,74 +990,31 @@ mod tests {
     }
 
     #[test]
-    fn detects_proton_free_countries() {
-        // Proton Free server names look like "NL-FREE#123" /
-        // "JP-FREE#45"; endpoints may be bare IPs, so the profile
-        // name the user keeps matters. All ten free countries
-        // (verified 2026-12-18) must resolve.
-        for (name, tz) in [
-            ("NL-FREE#123", "Europe/Amsterdam"),
-            ("JP-FREE#45", "Asia/Tokyo"),
-            ("RO-FREE#7", "Europe/Bucharest"),
-            ("PL-FREE#9", "Europe/Warsaw"),
-            ("NO-FREE#3", "Europe/Oslo"),
-            ("CH-FREE#5", "Europe/Zurich"),
-            ("SG-FREE#11", "Asia/Singapore"),
-            ("MX-FREE#2", "America/Mexico_City"),
-            ("CA-FREE#8", "America/Toronto"),
-            ("US-FREE#21", "America/New_York"),
-        ] {
-            assert_eq!(
-                detect_place(&profile(name, "185.159.157.131"))
-                    .unwrap()
-                    .timezone,
-                tz,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn auto_follows_vpn_profile_and_falls_back_to_utc() {
+    fn auto_follows_proxy_host_and_falls_back_to_utc() {
         let settings = IsolationSettings::default();
-        let sg = profile("SG - Laksa", "sin-17.example.invalid");
-        let eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
+        let eff = effective(&settings, Some("sg.example.invalid"));
         assert_eq!(eff.timezone.as_deref(), Some("Asia/Singapore"));
         assert_eq!(eff.language.as_deref(), Some("en-SG"));
         assert_eq!(eff.geolocation, "block");
 
-        let unknown = profile("Mystery", "example.invalid");
-        let eff = effective(&settings, &RoutePref::Vpn, Some(&unknown));
-        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
-
-        // Direct (VPN off) + Auto still follows the selected profile:
-        // timezone and language stay a consistent pair instead of
-        // leaking the system timezone next to a profile language
-        // (owner's v0.3.0 leak-test screenshot: Asia/Jakarta + en-SG).
-        let eff = effective(&settings, &RoutePref::Direct, Some(&sg));
-        assert_eq!(eff.timezone.as_deref(), Some("Asia/Singapore"));
-        assert_eq!(eff.language.as_deref(), Some("en-SG"));
-
-        // Switching the selected profile switches the pair, VPN off too.
-        let tokyo = profile("JP - Tokyo", "nrt.example.invalid");
-        let eff = effective(&settings, &RoutePref::Direct, Some(&tokyo));
-        assert_eq!(eff.timezone.as_deref(), Some("Asia/Tokyo"));
-        assert_eq!(eff.language.as_deref(), Some("ja-JP"));
-
-        // No profile at all: Auto still never presents the real
-        // system pair — neutral UTC + en-US until a profile is picked.
-        let eff = effective(&settings, &RoutePref::Direct, None);
+        // Proxy host with no place token: neutral pair, never the
+        // real system values.
+        let eff = effective(&settings, Some("proxy.example.invalid"));
         assert_eq!(eff.timezone.as_deref(), Some("UTC"));
         assert_eq!(eff.language.as_deref(), Some("en-US"));
-        assert!(eff.source.contains("no VPN profile"));
+
+        // No proxy at all: same neutral pair.
+        let eff = effective(&settings, None);
+        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
+        assert_eq!(eff.language.as_deref(), Some("en-US"));
+        assert!(eff.source.contains("no proxy"));
         assert_eq!(eff.geolocation, "block");
         assert!(eff.block_webrtc);
 
-        // A selected profile with an unknown location never leaks the
-        // system pair, even on Direct.
-        let eff = effective(&settings, &RoutePref::Direct, Some(&unknown));
-        assert_eq!(eff.timezone.as_deref(), Some("UTC"));
-        assert_eq!(eff.language.as_deref(), Some("en-US"));
+        // A different proxy host switches the pair.
+        let eff = effective(&settings, Some("hnd-287.example.invalid"));
+        assert_eq!(eff.timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(eff.language.as_deref(), Some("ja-JP"));
     }
 
     #[test]
@@ -1123,14 +1027,14 @@ mod tests {
             geolocation: "fake".into(),
             ..IsolationSettings::default()
         };
-        let eff = effective(&settings, &RoutePref::Direct, None);
+        let eff = effective(&settings, None);
         assert_eq!(eff.timezone.as_deref(), Some("Australia/Sydney"));
         assert_eq!(eff.geolocation, "fake");
         assert!(eff.latitude.unwrap() < -33.0);
 
         settings.timezone_mode = "system".into();
         settings.language_mode = "system".into();
-        let eff = effective(&settings, &RoutePref::Vpn, None);
+        let eff = effective(&settings, None);
         assert_eq!(eff.timezone, None);
         // Fake geo with a system timezone has no known city: block.
         assert_eq!(eff.geolocation, "block");
@@ -1155,8 +1059,7 @@ mod tests {
     #[test]
     fn script_carries_config_and_hooks() {
         let settings = IsolationSettings::default();
-        let sg = profile("SG - Laksa", "sin-17.example.invalid");
-        let eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
+        let eff = effective(&settings, Some("sg.example.invalid"));
         let script = init_script(&eff);
         assert!(script.contains("Asia/Singapore"));
         assert!(script.contains("en-SG"));
@@ -1175,14 +1078,12 @@ mod tests {
 
     #[test]
     fn newer_generation_wins_over_stale_stored_config() {
-        // v0.3.6 field bug: Tokyo profile active but the page kept
-        // reporting Asia/Singapore from a stored config that
-        // unconditionally overrode the embedded one.
+        // v0.3.6 field bug: Tokyo active but the page kept reporting
+        // Asia/Singapore from a stored config that unconditionally
+        // overrode the embedded one.
         let settings = IsolationSettings::default();
-        let sg = profile("SG - Laksa", "sin-17.example.invalid");
-        let tokyo = profile("tokyo", "hnd-287.example.invalid");
-        let sg_eff = effective(&settings, &RoutePref::Vpn, Some(&sg));
-        let tokyo_eff = effective(&settings, &RoutePref::Vpn, Some(&tokyo));
+        let sg_eff = effective(&settings, Some("sg.example.invalid"));
+        let tokyo_eff = effective(&settings, Some("hnd-287.example.invalid"));
         let gen_of = |script: &str| -> u64 {
             let start = script.find("\"gen\":").unwrap() + 6;
             script[start..]
@@ -1194,17 +1095,11 @@ mod tests {
         };
         let stored_sg = update_script(&sg_eff);
         let embedded_tokyo = init_script(&tokyo_eff);
-        // Stored SG config pushed before this webview existed has a
-        // lower generation than the embedded Tokyo config, so the
-        // init script's newer-wins rule keeps Tokyo.
         assert!(gen_of(&embedded_tokyo) > gen_of(&stored_sg));
         assert!(embedded_tokyo.contains("stored.gen > (embedded.gen || 0)"));
-        // An update pushed after creation wins over the embedded one.
         assert!(gen_of(&update_script(&tokyo_eff)) > gen_of(&embedded_tokyo));
-        // Reload rides in the same eval as the config write (no race).
         let atomic = update_and_reload_script(&tokyo_eff);
         assert!(atomic.find("Asia/Tokyo").unwrap() < atomic.find("location.reload()").unwrap());
-        // Reassert reloads once when the booted config is stale.
         let reassert = reassert_script(&tokyo_eff);
         assert!(reassert.contains("have.timezone !== want.timezone"));
         assert!(reassert.contains("location.reload()"));

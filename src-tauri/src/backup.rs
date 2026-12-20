@@ -76,20 +76,15 @@ pub fn encrypt_backup(payload: &BackupPayload, password: &str) -> Result<String,
 /// data. A backup is external input (it may come from another
 /// machine or another person): without this, crafted ids could
 /// traverse paths on profile delete, duplicate ids could mix up
-/// accounts/profiles, a planted media permission could pre-grant
+/// accounts, a planted media permission could pre-grant
 /// the microphone, a cookie entry could target a foreign domain,
 /// and a machine-specific download folder could silently redirect
 /// future downloads. Anything structurally wrong rejects the whole
 /// import; soft settings are sanitized to safe values.
 pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
-    use crate::route::RoutePref;
     use std::collections::HashSet;
     let state = &mut payload.state;
-    if state.accounts.len() > 100
-        || state.profiles.len() > 200
-        || state.alt_profiles.len() > 200
-        || payload.vault_entries.len() > 500
-    {
+    if state.accounts.len() > 100 || payload.vault_entries.len() > 500 {
         return Err(
             "That backup contains an implausible number of items. Nothing was changed.".into(),
         );
@@ -109,6 +104,16 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
                     .into(),
             );
         }
+        if let Some(proxy) = &account.proxy {
+            if crate::proxy::validate(&proxy.kind, &proxy.host, proxy.port, &proxy.username)
+                .is_err()
+            {
+                return Err(
+                    "That backup contains an account with an invalid proxy. Nothing was changed."
+                        .into(),
+                );
+            }
+        }
         // last_url is re-opened on wake; keep only muse.ai pages.
         // Sanitize rather than reject: backups exported by older
         // versions can legitimately contain an auth-provider URL
@@ -127,30 +132,6 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
             }
         }
     }
-    // Vault keys share one namespace across profile kinds.
-    let mut vault_ids: HashSet<&str> = HashSet::new();
-    for profile in &state.profiles {
-        if crate::store::safe_id_component(&profile.id) != profile.id
-            || !vault_ids.insert(profile.id.as_str())
-        {
-            return Err(
-                "That backup contains a duplicate or invalid VPN profile. Nothing was changed."
-                    .into(),
-            );
-        }
-    }
-    for profile in &state.alt_profiles {
-        if crate::store::safe_id_component(&profile.id) != profile.id
-            || !vault_ids.insert(profile.id.as_str())
-            || !matches!(profile.kind.as_str(), "vless" | "vmess" | "ssh")
-            || profile.port == 0
-        {
-            return Err(
-                "That backup contains a duplicate or invalid route profile. Nothing was changed."
-                    .into(),
-            );
-        }
-    }
     // Active/selected must point at something real, or the imported
     // app sits on a placeholder / "import a profile first" despite
     // having accounts and profiles.
@@ -161,55 +142,19 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     {
         state.active_account_id = state.accounts.first().map(|a| a.id.clone());
     }
-    if !state
-        .selected_profile_id
-        .as_ref()
-        .is_some_and(|selected| state.profiles.iter().any(|p| &p.id == selected))
-    {
-        state.selected_profile_id = state.profiles.first().map(|p| p.id.clone());
-    }
     if !matches!(state.auto_lock_minutes, 0 | 1 | 5 | 15 | 30 | 60) {
         state.auto_lock_minutes = 0;
-    }
-    match &state.route {
-        RoutePref::Manual { host, port, .. } => {
-            let host_ok = !host.is_empty()
-                && host.len() <= 253
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'));
-            if !host_ok || *port == 0 {
-                return Err(
-                    "That backup contains an invalid manual proxy route. Nothing was changed."
-                        .into(),
-                );
-            }
-        }
-        // The route kind must match the profile kind: an SSH route
-        // pointing at a VLESS profile (or vice versa) only failed
-        // later with a misleading "stored login is damaged".
-        RoutePref::Xray { profile_id }
-            if !state
-                .alt_profiles
-                .iter()
-                .any(|p| &p.id == profile_id && p.kind != "ssh") =>
-        {
-            state.route = RoutePref::Direct;
-        }
-        RoutePref::Ssh { profile_id }
-            if !state
-                .alt_profiles
-                .iter()
-                .any(|p| &p.id == profile_id && p.kind == "ssh") =>
-        {
-            state.route = RoutePref::Direct;
-        }
-        _ => {}
     }
     // Vault entries: only known keys, and cookie entries must be
     // valid muse.ai cookies (same guard as cookie import).
     for (key, value) in &payload.vault_entries {
-        if key == crate::store::MANUAL_PASSWORD_KEY || vault_ids.contains(key.as_str()) {
+        if let Some(account_id) = key.strip_prefix("proxy:") {
+            if !state.accounts.iter().any(|a| a.id == account_id) {
+                return Err(
+                    "That backup contains a proxy password for an unknown account. Nothing was changed."
+                        .into(),
+                );
+            }
             continue;
         }
         if let Some(account_id) = key.strip_prefix("cookie:") {
@@ -244,12 +189,6 @@ pub fn validate_payload(payload: &mut BackupPayload) -> Result<(), String> {
     // strings into the shell. Account ids may legitimately point
     // at accounts deleted before the backup was made.
     state.sanitize_activity();
-    if !matches!(
-        state.hotkey.as_str(),
-        "ctrl+alt+v" | "ctrl+shift+v" | "alt+v" | "off"
-    ) {
-        state.hotkey = "ctrl+alt+v".to_string();
-    }
     if !matches!(state.ui_language.as_deref(), None | Some("en") | Some("id")) {
         state.ui_language = None;
     }
@@ -314,7 +253,7 @@ pub fn decrypt_backup(text: &str, password: &str) -> Result<BackupPayload, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Account, VpnProfileMeta};
+    use crate::store::{Account, AccountProxy};
 
     fn payload() -> BackupPayload {
         let mut state = State::default();
@@ -328,19 +267,17 @@ mod tests {
             last_active_at: None,
             sleeping: false,
             pinned: false,
-        });
-        state.profiles.push(VpnProfileMeta {
-            id: "p1".into(),
-            name: "NL-FREE".into(),
-            provider: "proton".into(),
-            endpoint_host: "185.159.157.131".into(),
-            endpoint_port: 51820,
-            config_hash: None,
+            proxy: Some(AccountProxy {
+                kind: "socks5".into(),
+                host: "proxy.example.invalid".into(),
+                port: 1080,
+                username: "user".into(),
+            }),
         });
         let mut vault_entries = BTreeMap::new();
         vault_entries.insert(
-            "p1".to_string(),
-            "[Interface]\nPrivateKey = super-secret-key".to_string(),
+            crate::store::proxy_password_key("a1"),
+            "proxy-pass-123".to_string(),
         );
         BackupPayload {
             state,
@@ -351,12 +288,14 @@ mod tests {
     #[test]
     fn backup_roundtrip_and_no_plaintext() {
         let text = encrypt_backup(&payload(), "correct horse battery").unwrap();
-        assert!(!text.contains("super-secret-key"));
-        assert!(!text.contains("PrivateKey"));
+        assert!(!text.contains("proxy-pass-123"));
         let back = decrypt_backup(&text, "correct horse battery").unwrap();
         assert_eq!(back.state.accounts[0].name, "Work");
-        assert_eq!(back.state.profiles[0].name, "NL-FREE");
-        assert!(back.vault_entries["p1"].contains("super-secret-key"));
+        let proxy = back.state.accounts[0].proxy.as_ref().unwrap();
+        assert_eq!(proxy.host, "proxy.example.invalid");
+        assert!(
+            back.vault_entries[&crate::store::proxy_password_key("a1")].contains("proxy-pass-123")
+        );
     }
 
     #[test]
@@ -365,19 +304,14 @@ mod tests {
         let mut bad = payload();
         bad.state.accounts[0].id = "../../Documents".into();
         assert!(validate_payload(&mut bad).is_err());
-        // Duplicate profile id across vault namespace.
+        // Invalid proxy kind in an account.
         let mut bad = payload();
-        bad.state.alt_profiles.push(crate::store::AltProfileMeta {
-            id: "p1".into(),
-            name: "dup".into(),
-            kind: "vless".into(),
-            host: "example.com".into(),
-            port: 443,
-            summary: String::new(),
-            config_hash: None,
-            username: None,
-            host_key_fingerprint: None,
-        });
+        bad.state.accounts[0].proxy.as_mut().unwrap().kind = "ftp".into();
+        assert!(validate_payload(&mut bad).is_err());
+        // Proxy password for an unknown account.
+        let mut bad = payload();
+        bad.vault_entries
+            .insert(crate::store::proxy_password_key("ghost"), "x".into());
         assert!(validate_payload(&mut bad).is_err());
         // Foreign-domain cookie entry.
         let mut bad = payload();
@@ -394,7 +328,6 @@ mod tests {
         let mut soft = payload();
         soft.state.download_dir = Some("C:\\Startup".into());
         soft.state.zoom = 99.0;
-        soft.state.hotkey = "ctrl+alt+delete".into();
         soft.state
             .media_permissions
             .push(crate::media::MediaPermission {
@@ -406,35 +339,15 @@ mod tests {
         validate_payload(&mut soft).unwrap();
         assert!(soft.state.download_dir.is_none());
         assert_eq!(soft.state.zoom, 1.5);
-        assert_eq!(soft.state.hotkey, "ctrl+alt+v");
         assert!(soft.state.media_permissions.is_empty());
-        // Missing active/selected fall back to real entries, a bogus
-        // auto-lock interval resets, and a route kind pointing at the
-        // wrong profile kind falls back to Direct instead of failing
-        // later with a misleading damaged-login error.
+        // Missing active account falls back to a real one; a bogus
+        // auto-lock interval resets.
         let mut soft = payload();
         soft.state.active_account_id = None;
-        soft.state.selected_profile_id = None;
         soft.state.auto_lock_minutes = 7;
-        soft.state.alt_profiles.push(crate::store::AltProfileMeta {
-            id: "alt1".into(),
-            name: "ssh box".into(),
-            kind: "ssh".into(),
-            host: "example.com".into(),
-            port: 22,
-            summary: String::new(),
-            config_hash: None,
-            username: None,
-            host_key_fingerprint: None,
-        });
-        soft.state.route = crate::route::RoutePref::Xray {
-            profile_id: "alt1".into(),
-        };
         validate_payload(&mut soft).unwrap();
         assert_eq!(soft.state.active_account_id.as_deref(), Some("a1"));
-        assert_eq!(soft.state.selected_profile_id.as_deref(), Some("p1"));
         assert_eq!(soft.state.auto_lock_minutes, 0);
-        assert!(matches!(soft.state.route, crate::route::RoutePref::Direct));
     }
 
     #[test]
