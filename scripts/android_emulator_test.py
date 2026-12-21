@@ -431,9 +431,13 @@ def main():
     # Drawer: buka via \u2630, isi lengkap, tutup via ketuk luar,
     # buka lagi, tutup via Back, buka via geser tepi kiri.
     open_drawer()
+    # Drawer bisa lebih panjang dari layar (baris Pool proxy menambah satu
+    # baris): scroll ke tiap baris alih-alih menuntut semuanya terlihat
+    # sekaligus.
     for row in ("Akun (1)", "+ Tambah akun", "Jalur internet",
-                "Atur proxy akun ini", "Pengaturan", "Privasi"):
-        wait_for(f"drawer berisi {row}", contains=row)
+                "Atur proxy akun ini", "Pool proxy", "Pengaturan", "Privasi"):
+        scroll_drawer_until(contains=row)
+        print(f"[ok] drawer berisi {row}", flush=True)
     assert_within_screen(dump_ui(), "drawer terbuka")
     screenshot("drawer-open")
     # Baris Pengaturan bawah lipatan: scroll drawer, semua utuh.
@@ -444,7 +448,8 @@ def main():
             break
     for row in ("Tes kebocoran", "Bahasa", "Pembaruan", "Diagnostik",
                 "Unduhan", "Notifikasi", "Ulangi tour"):
-        wait_for(f"drawer berisi {row}", contains=row)
+        scroll_drawer_until(text=row)
+        print(f"[ok] drawer berisi {row}", flush=True)
     assert_within_screen(dump_ui(), "drawer terbuka (scroll)")
     screenshot("drawer-open-scrolled")
     print("[ok] drawer terbuka berisi akun+Proxy+Pengaturan", flush=True)
