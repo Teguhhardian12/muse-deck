@@ -26,7 +26,9 @@ data class Account(
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
     var sleeping: Boolean = false,
     /** Proxy upstream akun ini. null = langsung (tanpa proxy). */
-    var proxy: AccountProxy? = null
+    var proxy: AccountProxy? = null,
+    /** Node pool asal proxy ini (kursor rotasi). */
+    var poolIndex: Int? = null
 )
 
 /**
@@ -62,7 +64,12 @@ class Store(context: Context) {
                         it.name == o.optString("sessionStatus", "")
                     } ?: SessionStatus.NOT_OPENED,
                     o.optBoolean("sleeping", false),
-                    parseAccountProxy(o)
+                    parseAccountProxy(o),
+                    if (o.has("poolIndex") && !o.isNull("poolIndex")) {
+                        o.optInt("poolIndex", -1).takeIf { it >= 0 }
+                    } else {
+                        null
+                    }
                 )
             }
         } catch (e: Exception) {
@@ -99,6 +106,7 @@ class Store(context: Context) {
                             put("proxyPort", px.port)
                             put("proxyUsername", px.username)
                         }
+                        a.poolIndex?.let { put("poolIndex", it) }
                     }
             )
         }
@@ -144,6 +152,45 @@ class Store(context: Context) {
 
     fun deleteAccountCookies(accountId: String) {
         cookieFile(accountId).delete()
+    }
+
+    // ---------- pool proxy (P2) ----------
+    /** Node pool tersimpan; password ikut di sini (prefs) sampai dipasang
+     *  ke akun — saat dipakai, password pindah ke file terenkripsi akun. */
+    fun loadProxyPool(): MutableList<PoolNode> {
+        val raw = prefs.getString(KEY_PROXY_POOL, null) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(raw)
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                PoolNode(
+                    o.optString("kind", "socks5"),
+                    o.optString("host", ""),
+                    o.optInt("port", 0),
+                    o.optString("username", ""),
+                    o.optString("password", ""),
+                    o.optString("label", "")
+                )
+            }
+        } catch (e: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun saveProxyPool(nodes: List<PoolNode>) {
+        val arr = JSONArray()
+        for (n in nodes) {
+            arr.put(
+                JSONObject()
+                    .put("kind", n.kind)
+                    .put("host", n.host)
+                    .put("port", n.port)
+                    .put("username", n.username)
+                    .put("password", n.password)
+                    .put("label", n.label)
+            )
+        }
+        prefs.edit().putString(KEY_PROXY_POOL, arr.toString()).apply()
     }
 
     // ---------- password proxy per akun (terenkripsi) ----------
@@ -396,6 +443,7 @@ class Store(context: Context) {
         private const val KEY_UPDATE_KNOWN = "lastKnownUpdateVersion"
         private const val KEY_UPDATE_LAST_CHECK = "lastUpdateCheckMs"
         private const val KEY_DOWNLOAD_TREE = "downloadTreeUri"
+        private const val KEY_PROXY_POOL = "proxyPool"
         private const val KEY_NOTIFY_PROXY = "notifyProxyEvents"
         // Kunci lama era VPN: dibiarkan supaya deteksi data lama tetap jalan.
         private const val KEY_NOTIFY_VPN = "notifyVpnEvents"

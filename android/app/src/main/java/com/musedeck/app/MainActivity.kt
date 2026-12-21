@@ -853,6 +853,10 @@ class MainActivity : AppCompatActivity() {
             closeDrawer()
             clearActiveProxy()
         })
+        vpnSection.addView(drawerRow(s("Pool proxy…", "Proxy pool…")) {
+            closeDrawer()
+            proxyPoolDialog()
+        })
         vpnSection.addView(
             label(
                 s(
@@ -4293,6 +4297,244 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // ---------------- Pool proxy (P2) ----------------
+
+    private fun poolNodes(): MutableList<PoolNode> = store.loadProxyPool()
+
+    /** Import teks pool: parse, dedupe, simpan. Kembalikan (ditambah, total). */
+    private fun importPoolText(text: String): Pair<Int, Int> {
+        val nodes = poolNodes()
+        val parsed = ProxyPoolParser.parse(text)
+        var added = 0
+        for (node in parsed) {
+            if (nodes.any { it.dedupeKey == node.dedupeKey }) continue
+            nodes.add(node)
+            added++
+        }
+        if (added > 0) store.saveProxyPool(nodes)
+        return added to nodes.size
+    }
+
+    /** Pasang node pool [index] ke akun; template {session}/{rand} diekspansi. */
+    private fun applyPoolNode(account: Account, index: Int): Boolean {
+        val node = poolNodes().getOrNull(index) ?: return false
+        val session = ProxyTemplates.sessionToken(account.id)
+        val host = ProxyTemplates.expand(node.host, session)
+        val username = ProxyTemplates.expand(node.username, session)
+        val password = ProxyTemplates.expand(node.password, session)
+        if (ProxyRules.validate(node.kind, host, node.port, username) != null) return false
+        account.proxy = AccountProxy(node.kind, host, node.port, username)
+        account.poolIndex = index
+        if (username.isEmpty() || password.isEmpty()) {
+            store.deleteAccountProxyPassword(account.id)
+        } else {
+            store.saveAccountProxyPassword(account.id, password)
+        }
+        saveAccounts()
+        return true
+    }
+
+    private fun rotateAccountProxy(account: Account) {
+        val nodes = poolNodes()
+        if (nodes.isEmpty()) {
+            toast(s("Pool proxy masih kosong.", "The proxy pool is still empty."))
+            return
+        }
+        val current = account.poolIndex
+        val next = if (current == null || current >= nodes.size) 0 else (current + 1) % nodes.size
+        if (!applyPoolNode(account, next)) {
+            toast(s("Node pool itu tidak valid.", "That pool node is not valid."))
+            return
+        }
+        toast(s("Diputar ke node pool #${next + 1}.", "Rotated to pool node #${next + 1}."))
+        applyActiveRoute(true)
+    }
+
+    /** Dialog pool: impor daftar, tes semua (exit IP + ms), pakai, putar. */
+    private fun proxyPoolDialog() {
+        val account = activeAccount() ?: return
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        val importInput = EditText(this).apply {
+            hint = s(
+                "Satu node per baris: host:port, atau URL proxy lengkap",
+                "One node per line: host:port, or a full proxy URL"
+            )
+            minLines = 2
+            maxLines = 5
+            setTextColor(ink)
+        }
+        val feedback = label("", 13f, color = inkSecondary).apply {
+            setPadding(0, dp(6), 0, 0)
+            isSingleLine = false
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val results = mutableMapOf<Int, String>()
+
+        fun renderList() {
+            listBox.removeAllViews()
+            val nodes = poolNodes()
+            if (nodes.isEmpty()) {
+                listBox.addView(
+                    label(
+                        s(
+                            "Belum ada node. Tempel daftar lalu ketuk Impor.",
+                            "No nodes yet. Paste a list then tap Import."
+                        ),
+                        13f, color = inkSecondary
+                    )
+                )
+                return
+            }
+            nodes.forEachIndexed { index, node ->
+                val rowBox = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, dp(6), 0, dp(6))
+                }
+                val isActive = account.poolIndex == index
+                rowBox.addView(
+                    label(
+                        (if (isActive) "\u2713 " else "") + node.displayLabel(),
+                        14f, bold = isActive
+                    )
+                )
+                val meta = buildString {
+                    append(node.kind)
+                    append("://")
+                    append(ProxyRules.bareHost(node.host))
+                    append(":")
+                    append(node.port)
+                    if (node.username.isNotEmpty()) {
+                        append(" · ")
+                        append(node.username)
+                    }
+                    results[index]?.let {
+                        append(" · ")
+                        append(it)
+                    }
+                }
+                rowBox.addView(label(meta, 12f, color = inkSecondary))
+                rowBox.addView(
+                    smallButton(s("Pakai", "Use")) {
+                        if (applyPoolNode(account, index)) {
+                            applyActiveRoute(true)
+                            toast(s("Node #${index + 1} dipakai.", "Pool node #${index + 1} applied."))
+                        } else {
+                            toast(s("Node pool itu tidak valid.", "That pool node is not valid."))
+                        }
+                    }.apply {
+                        layoutParams = LinearLayout.LayoutParams(wrap, wrap)
+                    }
+                )
+                listBox.addView(rowBox)
+            }
+        }
+
+        fun addButton(text: String, weight: Float, action: () -> Unit) {
+            buttons.addView(
+                smallButton(text, action).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, wrap, weight)
+                }
+            )
+        }
+
+        addButton(s("Impor", "Import"), 1f) {
+            val (added, total) = importPoolText(importInput.text.toString())
+            importInput.setText("")
+            feedback.text = if (added > 0) {
+                s("$added node ditambah · $total di pool", "$added added · $total in pool")
+            } else {
+                s(
+                    "Tidak ada node baru (duplikat atau tidak valid).",
+                    "No new nodes (duplicates or invalid)."
+                )
+            }
+            renderList()
+        }
+        addButton(s("Tes semua", "Test all"), 1f) {
+            val nodes = poolNodes()
+            if (nodes.isEmpty()) {
+                feedback.text = s("Pool kosong.", "The pool is empty.")
+            } else {
+                feedback.text = s("Menguji ${nodes.size} node…", "Testing ${nodes.size} nodes…")
+                val session = ProxyTemplates.sessionToken(account.id)
+                val snapshotNodes = nodes.map { node ->
+                    PoolNode(
+                        node.kind,
+                        ProxyTemplates.expand(node.host, session),
+                        node.port,
+                        ProxyTemplates.expand(node.username, session),
+                        ProxyTemplates.expand(node.password, session),
+                        node.label
+                    )
+                }
+                val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+                for ((index, node) in snapshotNodes.withIndex()) {
+                    pool.execute {
+                        val started = System.currentTimeMillis()
+                        val server = LocalProxyServer(
+                            AccountProxy(node.kind, node.host, node.port, node.username),
+                            node.password
+                        )
+                        val text = try {
+                            val port = server.start()
+                            val ip = IpProbe.fetchPublicIp(
+                                timeoutMs = 6_000,
+                                proxy = loopbackProxy(port)
+                            )
+                            val ms = System.currentTimeMillis() - started
+                            if (ip != null) "\u2713 $ip · ${ms}ms" else s("\u2717 tidak menjawab", "\u2717 no answer")
+                        } catch (e: Exception) {
+                            s("\u2717 gagal", "\u2717 failed")
+                        } finally {
+                            server.close()
+                        }
+                        runOnUiThread {
+                            results[index] = text
+                            renderList()
+                        }
+                    }
+                }
+                pool.shutdown()
+            }
+        }
+        addButton(s("Putar", "Rotate"), 1f) {
+            rotateAccountProxy(account)
+            renderList()
+        }
+        addButton(s("Kosongkan", "Clear"), 1f) {
+            store.saveProxyPool(emptyList())
+            for (other in accounts) other.poolIndex = null
+            saveAccounts()
+            results.clear()
+            feedback.text = s("Pool dikosongkan.", "Pool cleared.")
+            renderList()
+        }
+
+        content.addView(importInput)
+        content.addView(buttons)
+        content.addView(feedback)
+        content.addView(listBox)
+        val scroll = android.widget.ScrollView(this).apply { addView(content) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(s("Pool proxy", "Proxy pool"))
+            .setView(scroll)
+            .setNegativeButton(s("Tutup", "Close"), null)
+            .create()
+        renderList()
+        dialog.show()
     }
 
     private fun accountInfoDialog(account: Account) {
