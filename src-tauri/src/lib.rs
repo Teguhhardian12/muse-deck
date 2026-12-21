@@ -1786,6 +1786,247 @@ async fn retry_account_route(app: AppHandle, account_id: String) -> Result<Snaps
     Ok(snapshot(&app))
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PoolEntryView {
+    index: usize,
+    label: String,
+    kind: String,
+    host: String,
+    port: u16,
+    username: String,
+    has_password: bool,
+}
+
+fn pool_views(entries: &[proxy::PoolEntry]) -> Vec<PoolEntryView> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| PoolEntryView {
+            index,
+            label: if entry.label.is_empty() {
+                format!("{}://{}:{}", entry.kind, entry.host, entry.port)
+            } else {
+                entry.label.clone()
+            },
+            kind: entry.kind.clone(),
+            host: entry.host.clone(),
+            port: entry.port,
+            username: entry.username.clone(),
+            has_password: !entry.password.is_empty(),
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PoolImportResult {
+    added: usize,
+    total: usize,
+}
+
+#[tauri::command]
+async fn proxy_pool(app: AppHandle) -> Vec<PoolEntryView> {
+    let state = app.state::<AppState>();
+    let store = state.store.lock().unwrap();
+    pool_views(&store.state.proxy_pool)
+}
+
+/// Import pool text (URL lines, base64 list, or a Clash `proxies:` block).
+#[tauri::command]
+async fn import_proxy_pool(app: AppHandle, text: String) -> Result<PoolImportResult, String> {
+    let parsed = proxy::parse_pool_text(&text)?;
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let mut added = 0usize;
+    for entry in parsed {
+        let key = entry.dedupe_key();
+        if store.state.proxy_pool.iter().any(|e| e.dedupe_key() == key) {
+            continue;
+        }
+        store.state.proxy_pool.push(entry);
+        added += 1;
+    }
+    if added > 0 {
+        store.save_state()?;
+    }
+    Ok(PoolImportResult {
+        added,
+        total: store.state.proxy_pool.len(),
+    })
+}
+
+#[tauri::command]
+async fn clear_proxy_pool(app: AppHandle) -> Result<usize, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    let removed = store.state.proxy_pool.len();
+    store.state.proxy_pool.clear();
+    for account in store.state.accounts.iter_mut() {
+        account.pool_index = None;
+    }
+    store.save_state()?;
+    Ok(removed)
+}
+
+#[tauri::command]
+async fn remove_pool_entry(app: AppHandle, index: usize) -> Result<Vec<PoolEntryView>, String> {
+    let state = app.state::<AppState>();
+    let mut store = state.store.lock().unwrap();
+    if index >= store.state.proxy_pool.len() {
+        return Err("That pool entry no longer exists.".to_string());
+    }
+    store.state.proxy_pool.remove(index);
+    for account in store.state.accounts.iter_mut() {
+        if let Some(current) = account.pool_index {
+            if current == index {
+                account.pool_index = None;
+            } else if current > index {
+                account.pool_index = Some(current - 1);
+            }
+        }
+    }
+    store.save_state()?;
+    Ok(pool_views(&store.state.proxy_pool))
+}
+
+/// Copy pool entry `index` into the account, expanding `{session}` /
+/// `{rand}` placeholders (sticky per account unless rotated).
+#[tauri::command]
+async fn apply_pool_entry(
+    app: AppHandle,
+    account_id: String,
+    index: usize,
+) -> Result<Snapshot, String> {
+    {
+        let state = app.state::<AppState>();
+        let mut store = state.store.lock().unwrap();
+        let Some(entry) = store.state.proxy_pool.get(index).cloned() else {
+            return Err("That pool entry no longer exists.".to_string());
+        };
+        let session = proxy::session_token(&account_id);
+        let host = proxy::expand_placeholders(&entry.host, &session);
+        let username = proxy::expand_placeholders(&entry.username, &session);
+        let password = proxy::expand_placeholders(&entry.password, &session);
+        proxy::validate(&entry.kind, &host, entry.port, &username)?;
+        let key = store::proxy_password_key(&account_id);
+        if username.is_empty() || password.is_empty() {
+            let _ = store.vault_remove(&key);
+        } else {
+            store.vault_put(&key, &password)?;
+        }
+        if !store.state.accounts.iter().any(|a| a.id == account_id) {
+            return Err("That account no longer exists.".to_string());
+        }
+        if let Some(account) = store.state.accounts.iter_mut().find(|a| a.id == account_id) {
+            account.proxy = Some(AccountProxy {
+                kind: entry.kind.clone(),
+                host,
+                port: entry.port,
+                username,
+            });
+            account.pool_index = Some(index);
+        }
+        store.save_state()?;
+    }
+    request_account_route(&app, &account_id);
+    Ok(snapshot(&app))
+}
+
+/// Rotate to the next pool entry (wraps), re-expanding `{rand}` so the
+/// provider hands out a fresh session/exit IP.
+#[tauri::command]
+async fn rotate_account_proxy(app: AppHandle, account_id: String) -> Result<Snapshot, String> {
+    let next_index = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let total = store.state.proxy_pool.len();
+        if total == 0 {
+            return Err("The proxy pool is empty. Import a proxy list first.".to_string());
+        }
+        let current = store
+            .state
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| "That account no longer exists.".to_string())?
+            .pool_index;
+        match current {
+            Some(index) => (index + 1) % total,
+            None => 0,
+        }
+    };
+    apply_pool_entry(app, account_id, next_index).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PoolTestResult {
+    index: usize,
+    label: String,
+    ok: bool,
+    exit_ip: Option<String>,
+    latency_ms: Option<u64>,
+    error: Option<String>,
+}
+
+/// Latency/exit-IP test for every pool entry (max 32 entries, one
+/// blocking thread each — pools are small and the probes are IO-bound).
+#[tauri::command]
+async fn test_proxy_pool(app: AppHandle) -> Result<Vec<PoolTestResult>, String> {
+    let entries = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        store
+            .state
+            .proxy_pool
+            .iter()
+            .take(32)
+            .enumerate()
+            .map(|(index, entry)| {
+                let label = if entry.label.is_empty() {
+                    format!("{}://{}:{}", entry.kind, entry.host, entry.port)
+                } else {
+                    entry.label.clone()
+                };
+                let url = proxy::proxy_url(
+                    &entry.kind,
+                    &entry.host,
+                    entry.port,
+                    &entry.username,
+                    &entry.password,
+                );
+                (index, label, url)
+            })
+            .collect::<Vec<_>>()
+    };
+    let handles: Vec<_> = entries
+        .into_iter()
+        .map(|(index, label, url)| {
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let result = ip::probe_public_ip_quick(Some(&url));
+                PoolTestResult {
+                    index,
+                    label,
+                    ok: result.is_ok(),
+                    exit_ip: result.as_ref().ok().cloned(),
+                    latency_ms: result.is_ok().then(|| started.elapsed().as_millis() as u64),
+                    error: result.err(),
+                }
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    for handle in handles {
+        if let Ok(result) = handle.join() {
+            out.push(result);
+        }
+    }
+    out.sort_by_key(|r| r.index);
+    Ok(out)
+}
+
 #[tauri::command]
 async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
     let account = {
@@ -1802,6 +2043,7 @@ async fn add_account(app: AppHandle, name: String) -> Result<Snapshot, String> {
             sleeping: false,
             pinned: false,
             proxy: None,
+            pool_index: None,
         };
         store.state.accounts.push(account.clone());
         store.state.active_account_id = Some(account.id.clone());
@@ -3136,6 +3378,7 @@ async fn reset_app_data(app: AppHandle) -> Result<Snapshot, String> {
             sleeping: false,
             pinned: false,
             proxy: None,
+            pool_index: None,
         };
         store.state.active_account_id = Some(account.id.clone());
         store.state.accounts.push(account);
@@ -3476,6 +3719,7 @@ async fn import_backup(app: AppHandle, password: String) -> Result<Snapshot, Str
                 sleeping: false,
                 pinned: false,
                 proxy: None,
+                pool_index: None,
             };
             store.state.active_account_id = Some(account.id.clone());
             store.state.accounts.push(account);
@@ -3889,6 +4133,7 @@ pub fn run() {
                     sleeping: false,
                     pinned: false,
                     proxy: None,
+                    pool_index: None,
                 };
                 store.state.active_account_id = Some(account.id.clone());
                 store.state.accounts.push(account);
@@ -4084,6 +4329,13 @@ pub fn run() {
             clear_account_proxy,
             test_account_proxy,
             retry_account_route,
+            proxy_pool,
+            import_proxy_pool,
+            clear_proxy_pool,
+            remove_pool_entry,
+            apply_pool_entry,
+            rotate_account_proxy,
+            test_proxy_pool,
             add_account,
             switch_account,
             set_account_sleeping,
@@ -4248,6 +4500,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             proxy,
+            pool_index: None,
         };
         let mut state = store::State::default();
         state.accounts.push(account(Some(AccountProxy {

@@ -119,12 +119,20 @@ pub struct Account {
     /// local forwarder runs in Direct mode).
     #[serde(default)]
     pub proxy: Option<AccountProxy>,
+    /// Index in the proxy pool this account was assigned from (rotation
+    /// cursor). Absent unless the account came from the pool.
+    #[serde(default)]
+    pub pool_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct State {
     pub accounts: Vec<Account>,
+    /// Local proxy pool (P2): imported nodes the user can assign/rotate.
+    /// Absent in state written before v0.4.1: defaults to empty.
+    #[serde(default)]
+    pub proxy_pool: Vec<crate::proxy::PoolEntry>,
     pub active_account_id: Option<String>,
     pub theme: String, // "auto" | "light" | "dark"
     /// Privacy isolation (timezone/language/geolocation/WebRTC).
@@ -307,6 +315,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             accounts: Vec::new(),
+            proxy_pool: Vec::new(),
             active_account_id: None,
             theme: "auto".to_string(),
             isolation: IsolationSettings::default(),
@@ -1182,6 +1191,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             proxy: None,
+            pool_index: None,
         });
         state.accounts[0].proxy = Some(AccountProxy {
             kind: "http".into(),
@@ -1210,6 +1220,7 @@ mod tests {
             sleeping: false,
             pinned: false,
             proxy: None,
+            pool_index: None,
         }
     }
 

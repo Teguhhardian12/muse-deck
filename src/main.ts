@@ -41,6 +41,8 @@ interface Account {
   statusSince?: number | null;
   /** Per-account upstream proxy (no password). null = direct. */
   proxy: AccountProxy | null;
+  /** Pool entry this account was assigned from (rotation cursor). */
+  poolIndex?: number | null;
   /** True when a proxy password is saved for this account. */
   hasProxyPassword: boolean;
   /** "off" = no proxy (direct), "connecting", "connected" (verified),
@@ -1976,6 +1978,117 @@ interface ProxyFormState {
 
 let proxyForm: ProxyFormState | null = null;
 
+interface PoolEntryView {
+  index: number;
+  label: string;
+  kind: string;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+}
+
+interface PoolTestResult {
+  index: number;
+  label: string;
+  ok: boolean;
+  exitIp: string | null;
+  latencyMs: number | null;
+  error: string | null;
+}
+
+let poolEntries: PoolEntryView[] = [];
+let poolResults: Record<number, PoolTestResult> = {};
+let poolBusy = false;
+
+async function refreshPool() {
+  try {
+    poolEntries = await invoke<PoolEntryView[]>("proxy_pool");
+  } catch {
+    poolEntries = [];
+  }
+  if (sheetAccountId !== null) renderAccountSheet();
+}
+
+function poolFeedback(text: string) {
+  const el = document.getElementById("pool-feedback");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("hidden", text === "");
+}
+
+/** Proxy pool (import list, latency test, assign, rotate). */
+function bindPoolUi(account: Account) {
+  const input = document.getElementById("pool-input") as HTMLTextAreaElement | null;
+  document.getElementById("pool-import")?.addEventListener("click", async () => {
+    const text = input?.value ?? "";
+    if (!text.trim()) {
+      poolFeedback(t("poolEmpty"));
+      return;
+    }
+    try {
+      const res = await invoke<{ added: number; total: number }>("import_proxy_pool", { text });
+      poolFeedback(t("poolImported", { added: String(res.added), total: String(res.total) }));
+      if (input) input.value = "";
+      await refreshPool();
+    } catch (error) {
+      poolFeedback(typeof error === "string" ? error : t("somethingWrong"));
+    }
+  });
+  document.getElementById("pool-test")?.addEventListener("click", async () => {
+    if (poolBusy) return;
+    poolBusy = true;
+    poolFeedback(t("poolTesting"));
+    try {
+      const results = await invoke<PoolTestResult[]>("test_proxy_pool");
+      poolResults = {};
+      for (const result of results) poolResults[result.index] = result;
+      poolFeedback("");
+      renderAccountSheet();
+    } catch (error) {
+      poolFeedback(typeof error === "string" ? error : t("somethingWrong"));
+    } finally {
+      poolBusy = false;
+    }
+  });
+  document.getElementById("pool-clear")?.addEventListener("click", async () => {
+    try {
+      await invoke("clear_proxy_pool");
+      poolResults = {};
+      await refreshPool();
+    } catch (error) {
+      poolFeedback(typeof error === "string" ? error : t("somethingWrong"));
+    }
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-pool-apply]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        const snap = await invoke<Snapshot>("apply_pool_entry", {
+          accountId: account.id,
+          index: Number(button.dataset.poolApply),
+        });
+        render(snap);
+        toast(t("proxySaved"));
+      } catch (error) {
+        proxyFeedback("err", typeof error === "string" ? error : t("somethingWrong"));
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
+  document.getElementById("proxy-rotate")?.addEventListener("click", async () => {
+    try {
+      const snap = await invoke<Snapshot>("rotate_account_proxy", { accountId: account.id });
+      render(snap);
+      toast(t("poolRotated"));
+    } catch (error) {
+      proxyFeedback("err", typeof error === "string" ? error : t("somethingWrong"));
+    }
+  });
+}
+
+
 function initProxyForm(account: Account) {
   const proxy = account.proxy;
   proxyForm = {
@@ -2041,6 +2154,7 @@ function showAccountSheet(account: Account, anchor: HTMLElement) {
   lastSheetSig = "";
   initProxyForm(account);
   renderAccountSheet();
+  void refreshPool();
   $("account-sheet").classList.remove("hidden");
   syncNativeViewsHidden();
   syncOverlayInert();
@@ -2175,6 +2289,32 @@ function renderAccountSheet() {
         ${account.proxy ? `<button id="proxy-clear" class="btn btn-ghost" type="button">${escapeHtml(t("clearProxy"))}</button>` : ""}
       </div>
       <p class="note">${escapeHtml(t("proxyNote"))}</p>
+      <div class="sheet-pool" id="pool-section">
+        <strong>${escapeHtml(t("poolSection"))}</strong>
+        <p class="note">${escapeHtml(t("poolNote"))}</p>
+        <textarea id="pool-input" rows="3" spellcheck="false" placeholder="${escapeHtml(t("poolPlaceholder"))}"></textarea>
+        <div class="row-gap">
+          <button id="pool-import" class="btn btn-secondary" type="button">${escapeHtml(t("poolImport"))}</button>
+          <button id="pool-test" class="btn btn-secondary" type="button">${escapeHtml(t("poolTest"))}</button>
+          ${poolEntries.length ? `<button id="pool-clear" class="btn btn-ghost" type="button">${escapeHtml(t("poolClear"))}</button>` : ""}
+        </div>
+        <p id="pool-feedback" class="note hidden"></p>
+        ${poolEntries.length ? `<ul class="pool-list">${poolEntries.map((entry) => {
+          const result = poolResults[entry.index];
+          const resultText = result
+            ? result.ok
+              ? `${result.exitIp ?? ""} · ${result.latencyMs ?? 0} ms`
+              : (result.error ?? "✗")
+            : "";
+          const active = account.poolIndex === entry.index;
+          return `<li class="pool-item${active ? " pool-item-active" : ""}">
+            <span class="pool-label">${escapeHtml(entry.label)}</span>
+            <span class="note">${escapeHtml(entry.kind)}://${escapeHtml(entry.host)}:${entry.port}${resultText ? ` · ${escapeHtml(resultText)}` : ""}</span>
+            <button class="btn btn-secondary" type="button" data-pool-apply="${entry.index}">${escapeHtml(t("poolUse"))}</button>
+          </li>`;
+        }).join("")}</ul>` : ""}
+        ${account.proxy ? `<div class="row-gap"><button id="proxy-rotate" class="btn btn-secondary" type="button">${escapeHtml(t("poolRotate"))}</button></div>` : ""}
+      </div>
     </div>
     <div class="sheet-group">
       ${detailRow(t("statusLabel"), sessionLabel(account))}
@@ -2439,6 +2579,8 @@ function renderAccountSheet() {
       },
     });
   });
+
+  bindPoolUi(account);
 }
 
 function wireAccountHub() {

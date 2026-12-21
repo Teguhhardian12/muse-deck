@@ -273,6 +273,7 @@ mod tests {
                 port: 1080,
                 username: "user".into(),
             }),
+            pool_index: None,
         });
         let mut vault_entries = BTreeMap::new();
         vault_entries.insert(

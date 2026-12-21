@@ -41,6 +41,33 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     en: "Each account uses only its own proxy. Proxy passwords are stored encrypted on this device.",
     id: "Tiap akun pakai proxy-nya sendiri. Password proxy disimpan terenkripsi di perangkat ini.",
   },
+  poolSection: { en: "Proxy pool", id: "Pool proxy" },
+  poolNote: {
+    en: "Paste a proxy list — one per line, base64, or a Clash proxies: block. {session} is sticky per account; {rand} changes on every rotate.",
+    id: "Tempel daftar proxy — satu per baris, base64, atau blok proxies: Clash. {session} menempel per akun; {rand} berubah tiap putar.",
+  },
+  poolPlaceholder: {
+    en: "host:port or http://user:pass@host:port",
+    id: "host:port atau http://user:pass@host:port",
+  },
+  poolImport: { en: "Import list", id: "Impor daftar" },
+  poolTest: { en: "Test all", id: "Tes semua" },
+  poolClear: { en: "Clear pool", id: "Kosongkan pool" },
+  poolUse: { en: "Use", id: "Pakai" },
+  poolRotate: { en: "Rotate proxy", id: "Putar proxy" },
+  poolRotated: {
+    en: "Rotated to the next pool proxy.",
+    id: "Diputar ke proxy pool berikutnya.",
+  },
+  poolImported: {
+    en: "{added} added · {total} in pool",
+    id: "{added} ditambah · {total} di pool",
+  },
+  poolEmpty: {
+    en: "Paste a proxy list first.",
+    id: "Tempel daftar proxy dulu.",
+  },
+  poolTesting: { en: "Testing every proxy…", id: "Menguji semua proxy…" },
   cryptoWarning: {
     en: "OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.",
     id: "Enkripsi keychain OS tidak tersedia di perangkat ini. Config VPN disimpan tanpa enkripsi di folder data aplikasi (izin file dibatasi). Jaga folder itu tetap pribadi.",
