@@ -1047,6 +1047,14 @@ def main():
     screenshot("drawer-account-switch-off")
     tap_account_row("Akun 2")
     open_drawer()
+    # Ketuk-baris bisa hanya memilih akun (placeholder "akun tidur") atau
+    # langsung membangunkan, tergantung akun aktif saat itu. Kalau switch
+    # masih Off, nyalakan eksplisit supaya tes tidak bergantung urutan.
+    xml = dump_ui()
+    off = find(xml, text="Off")
+    if off is not None:
+        tap_node(off, x_frac=0.85)
+        time.sleep(1.5)
     wait_for("Akun 2 bangun lagi", text="On")
     close_drawer()
     print("[ok] switch On/Off baris akun bisa diklik langsung", flush=True)
