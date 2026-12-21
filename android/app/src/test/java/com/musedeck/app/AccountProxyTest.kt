@@ -11,6 +11,9 @@ class AccountProxyTest {
     fun `validasi jenis host port username`() {
         assertNull(ProxyRules.validate("socks5", "proxy.example.com", 1080, ""))
         assertNull(ProxyRules.validate("http", "10.0.0.2", 8080, "user"))
+        // HTTPS proxy (TLS ke proxy, lalu CONNECT) juga diterima.
+        assertNull(ProxyRules.validate("https", "proxy.example.com", 8443, "u"))
+        assertEquals("https://proxy.example.com:8443", ProxyRules.label(AccountProxy("https", "proxy.example.com", 8443)))
         assertNull(ProxyRules.validate("socks5", "[2001:db8::1]", 1080, ""))
         assertEquals(ProxyField.KIND, ProxyRules.validate("ftp", "h", 1, ""))
         assertEquals(ProxyField.HOST, ProxyRules.validate("http", "", 1, ""))

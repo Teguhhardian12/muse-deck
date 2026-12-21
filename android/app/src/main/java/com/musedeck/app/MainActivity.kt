@@ -4144,8 +4144,11 @@ class MainActivity : AppCompatActivity() {
         monitorGeneration = -1
     }
 
-    private fun kindLabel(kind: String): String =
-        if (kind == "http") s("Jenis: HTTP", "Type: HTTP") else s("Jenis: SOCKS5", "Type: SOCKS5")
+    private fun kindLabel(kind: String): String = when (kind) {
+        "http" -> s("Jenis: HTTP", "Type: HTTP")
+        "https" -> s("Jenis: HTTPS", "Type: HTTPS")
+        else -> s("Jenis: SOCKS5", "Type: SOCKS5")
+    }
 
     private fun proxyFieldError(field: ProxyField): String = when (field) {
         ProxyField.KIND -> s("Pilih SOCKS5 atau HTTP.", "Choose SOCKS5 or HTTP.")
@@ -4224,7 +4227,11 @@ class MainActivity : AppCompatActivity() {
         content.addView(passInput)
         content.addView(resultText)
         kindButton.setOnClickListener {
-            kind = if (kind == "socks5") "http" else "socks5"
+            kind = when (kind) {
+                "socks5" -> "http"
+                "http" -> "https"
+                else -> "socks5"
+            }
             kindButton.text = kindLabel(kind)
         }
         val dialog = AlertDialog.Builder(this)
@@ -4442,12 +4449,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Dua baris x dua tombol: satu baris empat tombol memaksa teks
+        // membungkus ("Kosongkan" pecah) dan label tidak sejajar.
+        val buttonsRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        buttons.orientation = LinearLayout.HORIZONTAL
+        var slot = 0
         fun addButton(text: String, weight: Float, action: () -> Unit) {
-            buttons.addView(
+            val target = if (slot < 2) buttons else buttonsRow2
+            target.addView(
                 smallButton(text, action).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, wrap, weight)
+                    isAllCaps = false
+                    isSingleLine = true
+                    textSize = 13f
+                    layoutParams = LinearLayout.LayoutParams(0, wrap, weight).apply {
+                        if (slot % 2 == 1) marginStart = dp(8)
+                    }
                 }
             )
+            slot++
         }
 
         addButton(s("Impor", "Import"), 1f) {
@@ -4525,6 +4547,7 @@ class MainActivity : AppCompatActivity() {
 
         content.addView(importInput)
         content.addView(buttons)
+        content.addView(buttonsRow2)
         content.addView(feedback)
         content.addView(listBox)
         val scroll = android.widget.ScrollView(this).apply { addView(content) }

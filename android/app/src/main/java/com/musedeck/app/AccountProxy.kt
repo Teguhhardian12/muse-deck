@@ -20,7 +20,8 @@ data class AccountProxy(
 enum class ProxyField { KIND, HOST, PORT, USERNAME }
 
 object ProxyRules {
-    fun validKind(kind: String): Boolean = kind == "socks5" || kind == "http"
+    fun validKind(kind: String): Boolean =
+        kind == "socks5" || kind == "http" || kind == "https"
 
     fun validHost(host: String): Boolean {
         val h = host.trim()

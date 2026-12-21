@@ -154,16 +154,28 @@ class LocalProxyServer(
 
     /** Opens a tunnel to [host]:[port] through the upstream proxy. */
     private fun dialUpstream(host: String, port: Int): Tunnel? {
-        val socket = Socket()
+        var socket = Socket()
         try {
             socket.connect(
                 InetSocketAddress(bareHost(upstream.host), upstream.port),
                 CONNECT_TIMEOUT_MS
             )
             socket.soTimeout = CONNECT_TIMEOUT_MS
+            // Proxy HTTPS: TLS diselesaikan dulu ke proxy, lalu CONNECT
+            // dikirim di dalam tunnel itu.
+            if (upstream.kind == "https") {
+                val factory = javax.net.ssl.SSLSocketFactory.getDefault()
+                    as javax.net.ssl.SSLSocketFactory
+                val tls = factory.createSocket(
+                    socket, bareHost(upstream.host), upstream.port, true
+                ) as javax.net.ssl.SSLSocket
+                tls.soTimeout = CONNECT_TIMEOUT_MS
+                tls.startHandshake()
+                socket = tls
+            }
             val input = BufferedInputStream(socket.getInputStream())
             val output = BufferedOutputStream(socket.getOutputStream())
-            val ok = if (upstream.kind == "http") {
+            val ok = if (upstream.kind == "http" || upstream.kind == "https") {
                 httpConnect(socket, input, output, host, port)
             } else {
                 socks5Connect(input, output, host, port)

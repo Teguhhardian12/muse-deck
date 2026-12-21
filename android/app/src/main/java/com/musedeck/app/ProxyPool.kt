@@ -89,7 +89,8 @@ object ProxyPoolParser {
             "type" -> {
                 val kind = value.lowercase()
                 node.kind = when (kind) {
-                    "http", "https" -> "http"
+                    "http" -> "http"
+                    "https" -> "https"
                     "socks5", "socks" -> "socks5"
                     else -> ""
                 }
@@ -105,7 +106,7 @@ object ProxyPoolParser {
     private fun parseLine(line: String): PoolNode? {
         val (kind, afterScheme) = when {
             line.startsWith("http://") -> "http" to line.removePrefix("http://")
-            line.startsWith("https://") -> "http" to line.removePrefix("https://")
+            line.startsWith("https://") -> "https" to line.removePrefix("https://")
             line.startsWith("socks5h://") -> "socks5" to line.removePrefix("socks5h://")
             line.startsWith("socks5://") -> "socks5" to line.removePrefix("socks5://")
             line.startsWith("socks://") -> "socks5" to line.removePrefix("socks://")
