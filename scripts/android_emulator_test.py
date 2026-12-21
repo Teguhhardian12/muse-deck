@@ -782,7 +782,7 @@ def main():
     tap_desc("Menu akun Akun 2")
     node, _ = wait_for("menu Info akun", text="Info akun")
     tap_node(node)
-    wait_for("info sesi jujur", contains="diketahui")
+    wait_for("info sesi jujur", contains="Status login:")
     wait_for("info kuota jujur", contains="Kuota/kredit: tidak ditampilkan")
     screenshot("account-info")
     node, _ = wait_for("tombol Tutup info", text="Tutup")
