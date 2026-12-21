@@ -72,7 +72,9 @@ jobs:
             | grep -q "versionName='${VERSION}'" || {
               echo "versionName APK tidak sama dengan tag ${TAG}"; exit 1; }
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "release-assets/MuseDeck-${VERSION}-android.apk"
-          unzip -l "release-assets/MuseDeck-${VERSION}-android.apk" | grep -E "lib/.*\.so"
+          # Catatan: APK fork ini tidak lagi memuat native lib (tunnel
+          # WireGuard dibuang), jadi tidak ada assertion lib/*.so.
+          unzip -l "release-assets/MuseDeck-${VERSION}-android.apk" | tail -5
           ls -la release-assets
       - name: Upload APK artifact for the unified release
         uses: actions/upload-artifact@v4
