@@ -24,10 +24,11 @@ assert.match(css, /grid-template-rows:\s*minmax\(36px, auto\) 1fr minmax\(22px, 
 assert.match(css, /height:\s*max\(34px, 2\.125rem\)/);
 ok("rail 44px, column 200px, topbar 36px, status 22px, rows 34px");
 
-// Shell structure: rail panels, top bar, status strip.
+// Shell structure: rail panels (accounts/privacy/settings), top bar,
+// status strip.
 for (const id of [
-  "rail", "rail-accounts", "rail-route", "rail-privacy", "rail-settings",
-  "panel-accounts", "panel-route", "panel-privacy", "panel-settings",
+  "rail", "rail-accounts", "rail-privacy", "rail-settings",
+  "panel-accounts", "panel-privacy", "panel-settings",
   "topbar", "ip-chip", "topbar-search", "topbar-settings", "nav-reload",
   "status-strip", "status-route", "status-ip", "status-iso",
   "status-ram", "status-download", "decision-bell", "bell-badge",
@@ -40,8 +41,7 @@ ok("rail/topbar/status/panel elements present");
 // Every pre-redo function keeps a reachable control.
 for (const id of [
   "add-account", "tidy-accounts", "account-search", "account-sort",
-  "bulk-sleep", "bulk-wake", "vpn-switch", "profile-select",
-  "import-profile", "manual-apply", "alt-add", "ssh-add",
+  "bulk-sleep", "bulk-wake",
   "iso-tz-mode", "iso-lang-mode", "iso-geo", "iso-webrtc",
   "leak-test", "clean-up", "backup-export", "backup-import",
   "lock-set", "download-dir-pick", "set-ui-language", "take-tour",
@@ -51,6 +51,21 @@ for (const id of [
   assert.ok(html.includes(`id="${id}"`), `missing control #${id}`);
 }
 ok("all legacy functions keep a control");
+
+// Per-account proxy commands replaced the global route commands.
+for (const command of [
+  "set_account_proxy", "clear_account_proxy",
+  "test_account_proxy", "retry_account_route",
+]) {
+  assert.ok(main.includes(`"${command}"`), `missing command ${command}`);
+}
+for (const removed of [
+  "set_route", "retry_route", "check_ip", "import_profile",
+  "select_profile", "save_ssh_profile", "pick_conf_file",
+]) {
+  assert.ok(!main.includes(`"${removed}"`), `removed command ${removed} still called`);
+}
+ok("per-account proxy commands wired, global route commands gone");
 
 // Single density: no toggle in markup, state, commands or strings.
 // (Comments may mention the removed mode; functional tokens may not.)

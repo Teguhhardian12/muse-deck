@@ -41,7 +41,7 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|fontScale|density|locale|layoutDirection|keyboard|screenLayout|smallestScreenSize"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
@@ -61,21 +61,5 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
-        <!--
-          WireGuard tunnel library service. The library merges its own
-          declaration; we re-declare it explicitly so the BIND_VPN_SERVICE
-          permission and intent-filter are visible and auditable here.
-          Only this app's traffic enters the tunnel: the config we hand to
-          GoBackend always carries IncludedApplications=<this package>.
-        -->
-        <service
-            android:name="com.wireguard.android.backend.GoBackend$VpnService"
-            android:exported="false"
-            android:permission="android.permission.BIND_VPN_SERVICE"
-            tools:node="merge">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
     </application>
 </manifest>

@@ -483,6 +483,7 @@ summary { cursor: pointer; font-weight: 600; font-size: 0.75rem; color: var(--ac
 .seg.active { background: var(--surface); box-shadow: 0 1px 3px rgba(0,0,0,0.12); }
 .note { font-size: 0.6875rem; color: var(--ink-2); margin-top: 8px; overflow-wrap: anywhere; }
 .note-warn { color: var(--warning); }
+.note-ok { color: var(--success); }
 .check-row {
   display: flex; gap: 7px; align-items: flex-start;
   margin-top: 10px; font-size: 0.75rem; cursor: pointer;
@@ -803,6 +804,19 @@ html[data-theme="dark"] #status-route.route-fail { color: var(--danger); }
 .sheet-action-primary { color: var(--accent-link); font-weight: 600; }
 .sheet-action-danger { color: #d70015; }
 html[data-theme="dark"] .sheet-action-danger { color: var(--danger); }
+
+/* Per-account proxy form inside the account sheet. */
+.sheet-proxy { padding: 10px 12px 12px; }
+.sheet-proxy-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.sheet-proxy-head strong { font-size: 0.8125rem; font-weight: 600; }
+.sheet-proxy .field-label { margin: 8px 0 3px; }
+.sheet-proxy .row-gap { margin-top: 10px; }
+.proxy-status-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.proxy-status-row .note { margin-top: 0; flex: 1; min-width: 0; }
+.proxy-status-row .btn { flex: none; }
+.proxy-fail-dot { flex: none; margin-left: 2px; }
 
 .inbox-list { display: flex; flex-direction: column; gap: 7px; }
 .inbox-item {

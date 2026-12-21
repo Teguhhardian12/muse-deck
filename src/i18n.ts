@@ -38,8 +38,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   useProxy: { en: "Use this proxy", id: "Pakai proxy ini" },
   proxyNote: {
-    en: "Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.",
-    id: "Password proxy disimpan terenkripsi. Catatan: sebagian webview sistem mengabaikan login proxy.",
+    en: "Each account uses only its own proxy. Proxy passwords are stored encrypted on this device.",
+    id: "Tiap akun pakai proxy-nya sendiri. Password proxy disimpan terenkripsi di perangkat ini.",
   },
   cryptoWarning: {
     en: "OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.",
@@ -47,25 +47,25 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   privacyIsolation: { en: "Privacy isolation", id: "Isolasi privasi" },
   privacyNote: {
-    en: "What account pages see as your timezone, language and location. Auto follows the selected VPN profile's location — even while the VPN is off, and never shows your real system values (neutral UTC until you pick a profile). System shows your real values: only pick it if you mean to.",
-    id: "Zona waktu, bahasa, dan lokasi yang dilihat halaman akun. Auto mengikuti lokasi profil VPN terpilih — bahkan saat VPN mati, dan tidak pernah menampilkan nilai sistem aslimu (netral UTC sampai kamu memilih profil). Sistem menampilkan nilai aslimu: pilih hanya kalau memang sengaja.",
+    en: "What account pages see as your timezone, language and location. Auto follows the active account's proxy location, so the browser never contradicts the exit IP. System shows your real values: only pick it if you mean to.",
+    id: "Zona waktu, bahasa, dan lokasi yang dilihat halaman akun. Auto mengikuti lokasi proxy akun aktif, jadi browser tidak bertentangan dengan exit IP. Sistem menampilkan nilai aslimu: pilih hanya kalau memang sengaja.",
   },
   timezone: { en: "Timezone", id: "Zona waktu" },
-  autoFollowVpn: { en: "Auto — follow VPN location", id: "Auto — ikut lokasi VPN" },
+  autoFollowVpn: { en: "Auto — follow proxy location", id: "Auto — ikut lokasi proxy" },
   custom: { en: "Custom…", id: "Pilih sendiri…" },
   systemNoSpoof: { en: "System (no spoof)", id: "Sistem (apa adanya)" },
   pageLanguage: { en: "Language pages see", id: "Bahasa yang dilihat website" },
   geolocation: { en: "Location (geolocation)", id: "Lokasi (GPS)" },
   geoBlock: { en: "Block — never share", id: "Blokir — jangan pernah dibagikan" },
-  geoFake: { en: "Fake — VPN city", id: "Palsu — kota VPN" },
+  geoFake: { en: "Fake — proxy city", id: "Palsu — kota proxy" },
   geoSystem: { en: "System — real location", id: "Sistem — lokasi asli" },
   blockWebrtc: {
-    en: "Block WebRTC (stops IP leaks around the route)",
-    id: "Blokir WebRTC (mencegah IP bocor di luar jalur)",
+    en: "Block WebRTC (stops IP leaks around the proxy)",
+    id: "Blokir WebRTC (mencegah IP bocor di luar proxy)",
   },
   micCamera: { en: "Microphone & camera", id: "Mikrofon & kamera" },
   micCameraNote: {
-    en: "Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the route.",
+    en: "Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the proxy.",
     id: "Website minta izin dulu: kamu pilih Izinkan sekali, Selalu izinkan untuk akun ini, atau Blokir. WebRTC tetap diblokir, jadi input suara tidak bisa membocorkan IP-mu.",
   },
   accountTimezoneNote: {
@@ -103,8 +103,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   exportBackup: { en: "Export backup…", id: "Ekspor backup…" },
   importBackup: { en: "Import backup…", id: "Impor backup…" },
   backupNote: {
-    en: "Backups are encrypted with your password (accounts, VPN profiles, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.",
-    id: "Backup dienkripsi dengan password-mu (akun, profil VPN, pengaturan). Sesi login Muse <strong>tidak</strong> ikut — setelah impor di tempat lain kamu login lagi.",
+    en: "Backups are encrypted with your password (accounts, proxies, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.",
+    id: "Backup dienkripsi dengan password-mu (akun, proxy, pengaturan). Sesi login Muse <strong>tidak</strong> ikut — setelah impor di tempat lain kamu login lagi.",
   },
   setAppLock: { en: "Set app lock…", id: "Atur kunci aplikasi…" },
   changeAppLock: { en: "Change / turn off app lock…", id: "Ubah / matikan kunci aplikasi…" },
@@ -130,7 +130,10 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   goHome: { en: "Go to muse.ai", id: "Ke muse.ai" },
   zoomOut: { en: "Zoom out", id: "Perkecil" },
   zoomIn: { en: "Zoom in", id: "Perbesar" },
-  ipChipTitle: { en: "Click to re-check the public IP", id: "Klik untuk cek ulang IP publik" },
+  ipChipTitle: {
+    en: "Click to manage the active account's proxy",
+    id: "Klik untuk atur proxy akun aktif",
+  },
   noAccountTitle: { en: "No account yet", id: "Belum ada akun" },
   noAccountText: {
     en: "Add an account in the sidebar to get started.",
@@ -157,6 +160,21 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   // Dynamic render strings
   direct: { en: "Direct", id: "Direct" },
+  statusProxyOnIp: { en: "Proxy on · {ip}", id: "Proxy aktif · {ip}" },
+  statusCheckingProxy: { en: "Checking proxy…", id: "Mengecek proxy…" },
+  statusBlockedProxy: { en: "Blocked (proxy failed)", id: "Diblokir (proxy gagal)" },
+  statusIpNoProxy: { en: "Direct — no proxy", id: "Langsung — tanpa proxy" },
+  checkingProxy: { en: "Checking proxy…", id: "Mengecek proxy…" },
+  routeOff: {
+    en: "No proxy — direct connection",
+    id: "Belum pakai proxy — koneksi langsung",
+  },
+  proxyVerified: {
+    en: "Proxy verified · exit IP {ip}",
+    id: "Proxy terverifikasi · Exit IP {ip}",
+  },
+  proxyOnShort: { en: "Proxy on", id: "Proxy aktif" },
+  blockedShort: { en: "Blocked", id: "Diblokir" },
   publicIp: { en: "Public IP", id: "IP publik" },
   ipUnavailable: {
     en: "Public IP check unavailable right now. Tap the IP chip to retry.",
@@ -192,8 +210,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   trafficBlocked: { en: "Traffic blocked", id: "Trafik diblokir" },
   trafficBlockedText: {
-    en: "The VPN/proxy route could not be verified, so account pages stay closed instead of loading on your real IP. Use the actions in the Internet route panel.",
-    id: "Jalur VPN/proxy tidak bisa dibuktikan aman, jadi halaman akun tetap ditutup daripada dimuat lewat IP aslimu. Pakai tombol di panel Jalur internet.",
+    en: "This account's proxy could not be verified, so its pages stay closed instead of loading on your real IP. Open the account's … menu to fix or retry its proxy.",
+    id: "Proxy akun ini tidak bisa dibuktikan aman, jadi halamannya tetap ditutup daripada dimuat lewat IP aslimu. Buka menu … akunnya untuk memperbaiki atau mencoba ulang proxy-nya.",
   },
   noProfileYet: { en: "No VPN profile yet", id: "Belum ada profil VPN" },
   needsReimport: { en: "Needs re-import", id: "Perlu impor ulang" },
@@ -308,20 +326,20 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   password: { en: "Password", id: "Password" },
   exportBackupTitle: { en: "Export encrypted backup", id: "Ekspor backup terenkripsi" },
   exportBackupBody: {
-    en: "Choose a password for the backup file (at least 8 characters). Accounts, VPN profiles and settings are encrypted with it. <strong>Muse sign-in sessions are not included.</strong> If you forget this password, the backup cannot be opened.",
-    id: "Pilih password untuk file backup (minimal 8 karakter). Akun, profil VPN, dan pengaturan dienkripsi dengannya. <strong>Sesi login Muse tidak ikut.</strong> Kalau password ini lupa, backup tidak bisa dibuka.",
+    en: "Choose a password for the backup file (at least 8 characters). Accounts, proxies and settings are encrypted with it. <strong>Muse sign-in sessions are not included.</strong> If you forget this password, the backup cannot be opened.",
+    id: "Pilih password untuk file backup (minimal 8 karakter). Akun, proxy, dan pengaturan dienkripsi dengannya. <strong>Sesi login Muse tidak ikut.</strong> Kalau password ini lupa, backup tidak bisa dibuka.",
   },
   chooseFileExport: { en: "Choose file & export", id: "Pilih file & ekspor" },
   importBackupTitle: { en: "Import encrypted backup", id: "Impor backup terenkripsi" },
   importBackupBody: {
-    en: "This replaces current accounts, VPN profiles and settings with the backup's. <strong>Muse sign-in sessions are not restored</strong> — you will sign in again on each account.",
-    id: "Ini mengganti akun, profil VPN, dan pengaturan sekarang dengan isi backup. <strong>Sesi login Muse tidak dipulihkan</strong> — kamu akan login lagi di tiap akun.",
+    en: "This replaces current accounts, proxies and settings with the backup's. <strong>Muse sign-in sessions are not restored</strong> — you will sign in again on each account.",
+    id: "Ini mengganti akun, proxy, dan pengaturan sekarang dengan isi backup. <strong>Sesi login Muse tidak dipulihkan</strong> — kamu akan login lagi di tiap akun.",
   },
   chooseFileImport: { en: "Choose file & import", id: "Pilih file & impor" },
   changeLockTitle: { en: "Change app lock password", id: "Ubah password kunci aplikasi" },
   setLockBody: {
-    en: "While locked, account pages are hidden and account traffic is blocked. <strong>There is no password recovery:</strong> if you forget it, the only way back is resetting app data, which deletes VPN profiles (re-import needed) and accounts. A short numeric PIN is weak — a longer password is strongly recommended.",
-    id: "Saat terkunci, halaman akun disembunyikan dan trafik akun diblokir. <strong>Tidak ada pemulihan password:</strong> kalau lupa, satu-satunya jalan adalah reset data aplikasi, yang menghapus profil VPN (perlu impor ulang) dan akun. PIN angka pendek itu lemah — password lebih panjang sangat disarankan.",
+    en: "While locked, account pages are hidden and account traffic is blocked. <strong>There is no password recovery:</strong> if you forget it, the only way back is resetting app data, which deletes your accounts and their proxies. A short numeric PIN is weak — a longer password is strongly recommended.",
+    id: "Saat terkunci, halaman akun disembunyikan dan trafik akun diblokir. <strong>Tidak ada pemulihan password:</strong> kalau lupa, satu-satunya jalan adalah reset data aplikasi, yang menghapus akun dan proxy-nya. PIN angka pendek itu lemah — password lebih panjang sangat disarankan.",
   },
   saveLockPassword: { en: "Save lock password", id: "Simpan password kunci" },
   weakSecretConfirm: {
@@ -345,8 +363,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   lockTurnedOff: { en: "App lock turned off.", id: "Kunci aplikasi dimatikan." },
   wrongPassword: { en: "Wrong password.", id: "Password salah." },
   resetConfirm1: {
-    en: "Reset app data? This deletes accounts, VPN profiles and settings from Muse Deck. There is no undo. You will need to re-import your .conf files and sign in again.",
-    id: "Reset data aplikasi? Ini menghapus akun, profil VPN, dan pengaturan dari Muse Deck. Tidak bisa dibatalkan. Kamu harus impor ulang file .conf dan login lagi.",
+    en: "Reset app data? This deletes accounts, their proxies and settings from Muse Deck. There is no undo. You will need to add your accounts and sign in again.",
+    id: "Reset data aplikasi? Ini menghapus akun, proxy-nya, dan pengaturan dari Muse Deck. Tidak bisa dibatalkan. Kamu harus menambah akun lagi dan login ulang.",
   },
   resetConfirm2: { en: "Really reset everything?", id: "Benar-benar reset semuanya?" },
   noMediaDecisions: {
@@ -397,13 +415,18 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   tourStepOf: { en: "Step {n} of {total}", id: "Langkah {n} dari {total}" },
   tourWelcomeTitle: { en: "Welcome to Muse Deck", id: "Selamat datang di Muse Deck" },
   tourWelcomeBody: {
-    en: "Many Muse accounts in one window, each signed in separately, with a built-in VPN that changes every account's IP with one click. This short tour shows the essentials — skip any time.",
-    id: "Banyak akun Muse dalam satu jendela, masing-masing login terpisah, dengan VPN bawaan yang mengubah IP semua akun sekali klik. Panduan singkat ini menunjukkan yang penting — lewati kapan saja.",
+    en: "Many Muse accounts in one window, each signed in separately and each with its own optional HTTP/SOCKS5 proxy. This short tour shows the essentials — skip any time.",
+    id: "Banyak akun Muse dalam satu jendela, masing-masing login terpisah dan punya proxy HTTP/SOCKS5 sendiri kalau mau. Panduan singkat ini menunjukkan yang penting — lewati kapan saja.",
   },
   tourAccountsTitle: { en: "Your accounts", id: "Akun-akunmu" },
   tourAccountsBody: {
-    en: "Add as many Muse accounts as you like. Each keeps its own separate login — click to switch; switching never changes your IP. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
-    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah — klik untuk berpindah; berpindah tidak mengubah IP-mu. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
+    en: "Add as many Muse accounts as you like. Each keeps its own separate login and its own optional proxy — click to switch. Search, filter, sort and pin favourites to the top, sleep idle accounts to save RAM, and use the … button for the full account sheet.",
+    id: "Tambah akun Muse sebanyak yang kamu mau. Tiap akun login-nya terpisah dan bisa punya proxy sendiri — klik untuk berpindah. Cari, saring, urutkan, pin favorit ke atas, tidurkan akun yang idle untuk hemat RAM, dan pakai tombol … untuk lembar akun penuh.",
+  },
+  tourProxyTitle: { en: "A proxy per account", id: "Proxy per akun" },
+  tourProxyBody: {
+    en: "Open an account's … menu to give it its own HTTP or SOCKS5 proxy. Test it, save it, and this strip shows the active account's proxy state and exit IP. If the proxy fails, that account's traffic stays blocked instead of leaking on your real IP.",
+    id: "Buka menu … akun untuk memberi proxy HTTP atau SOCKS5 sendiri. Uji, simpan, dan strip ini menunjukkan status proxy akun aktif beserta exit IP-nya. Kalau proxy gagal, trafik akun itu tetap diblokir daripada bocor lewat IP aslimu.",
   },
   tourImportTitle: { en: "Import a VPN profile", id: "Impor profil VPN" },
   tourImportBody: {
@@ -417,8 +440,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourPrivacyTitle: { en: "Privacy isolation", id: "Isolasi privasi" },
   tourPrivacyBody: {
-    en: "Websites also see your timezone, language and location. Here they follow the VPN location automatically, GPS is blocked, and WebRTC cannot leak your IP. Note: each Muse account's own timezone lives in its Muse settings too.",
-    id: "Website juga melihat zona waktu, bahasa, dan lokasimu. Di sini semuanya mengikuti lokasi VPN secara otomatis, GPS diblokir, dan WebRTC tidak bisa membocorkan IP-mu. Catatan: zona waktu tiap akun Muse juga ada di pengaturan Muse akun itu.",
+    en: "Websites also see your timezone, language and location. Here they follow the active account's proxy location automatically, GPS is blocked, and WebRTC cannot leak your IP. Note: each Muse account's own timezone lives in its Muse settings too.",
+    id: "Website juga melihat zona waktu, bahasa, dan lokasimu. Di sini semuanya mengikuti lokasi proxy akun aktif secara otomatis, GPS diblokir, dan WebRTC tidak bisa membocorkan IP-mu. Catatan: zona waktu tiap akun Muse juga ada di pengaturan Muse akun itu.",
   },
   tourAppTitle: { en: "Leak test, backup & lock", id: "Tes kebocoran, backup & kunci" },
   tourAppBody: {
@@ -427,8 +450,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   tourFinishTitle: { en: "You're ready", id: "Kamu siap" },
   tourFinishBody: {
-    en: "Sign in to your first account, import a .conf when you want the VPN, and flip the switch. You can replay this tour any time from App, backup & lock.",
-    id: "Masuk ke akun pertamamu, impor .conf saat ingin VPN, lalu nyalakan saklarnya. Panduan ini bisa diputar lagi kapan saja dari Aplikasi, backup & kunci.",
+    en: "Sign in to your first account, open its … menu if you want to set a proxy, and watch the status strip for its exit IP. You can replay this tour any time from App, backup & lock.",
+    id: "Masuk ke akun pertamamu, buka menu …-nya kalau mau memasang proxy, dan lihat status strip untuk Exit IP-nya. Panduan ini bisa diputar lagi kapan saja dari Aplikasi, backup & kunci.",
   },
   // Optional alternative routes (VLESS/VMess + SSH). WireGuard stays
   // the default; these live collapsed under "Other route options".
@@ -610,8 +633,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   chooseFolder: { en: "Choose folder…", id: "Pilih folder…" },
   useDefaultFolder: { en: "Use default", id: "Pakai bawaan" },
   notificationsLabel: {
-    en: "System notifications (route drop/reconnect, update, download finished)",
-    id: "Notifikasi sistem (jalur putus/sambung lagi, pembaruan, unduhan selesai)",
+    en: "System notifications (proxy drop/reconnect, update, download finished)",
+    id: "Notifikasi sistem (proxy putus/sambung lagi, pembaruan, unduhan selesai)",
   },
   notificationSoundLabel: {
     en: "Play a short sound with notifications",
@@ -625,8 +648,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   menuLabel: { en: "Menu", id: "Menu" },
   drawerStepTitle: { en: "Menu & small windows", id: "Menu & jendela kecil" },
   drawerStepBody: {
-    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Internet route, Privacy and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
-    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Jalur internet, Privasi, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
+    en: "The ☰ button hides or shows the account column; the icon rail on the left switches between Accounts, Privacy and Settings. Shrink the window as narrow as a phone and the column becomes a drawer over the page.",
+    id: "Tombol ☰ menyembunyikan atau menampilkan kolom akun; rail ikon di kiri berpindah antara Akun, Privasi, dan Pengaturan. Kecilkan jendela sesempit HP dan kolomnya jadi drawer di atas halaman.",
   },
   themeLabel: { en: "Theme", id: "Tema" },
   pageZoom: { en: "Page zoom", id: "Zoom halaman" },
@@ -694,10 +717,10 @@ const STRINGS: Record<string, { en: string; id: string }> = {
     id: "Menidurkan {n} akun idle",
   },
   statusVpnOn: { en: "VPN connected", id: "VPN terhubung" },
-  statusProxyOn: { en: "Proxy connected", id: "Proxy terhubung" },
+  statusProxyOn: { en: "Proxy on", id: "Proxy aktif" },
   statusXrayOn: { en: "VLESS/VMess connected", id: "VLESS/VMess terhubung" },
   statusSshOn: { en: "SSH connected", id: "SSH terhubung" },
-  statusDirect: { en: "Direct (no VPN)", id: "Direct (tanpa VPN)" },
+  statusDirect: { en: "Direct", id: "Direct" },
   statusConnecting: { en: "Connecting…", id: "Menghubungkan…" },
   statusBlocked: { en: "Blocked — route failed", id: "Terblokir — jalur gagal" },
   statusIpVerified: { en: "IP verified {ip}", id: "IP terverifikasi {ip}" },
@@ -708,8 +731,8 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   },
   statusIpUnknown: { en: "IP unknown", id: "IP belum diketahui" },
   statusFollowsRoute: {
-    en: "{tz} · {lang} follows route",
-    id: "{tz} · {lang} ikut route",
+    en: "{tz} · {lang} follows proxy",
+    id: "{tz} · {lang} ikut proxy",
   },
   statusRamMeasured: { en: "RAM ±{mb} MB", id: "RAM ±{mb} MB" },
   statusRamUnknown: { en: "RAM —", id: "RAM —" },
@@ -837,6 +860,24 @@ const STRINGS: Record<string, { en: string; id: string }> = {
   whatsNewInboxBody: {
     en: "A small dot on each avatar shows the agent state — working, done, possibly stuck (a guess), or waiting for approval. The bell in the left rail counts accounts that need you; tapping one opens that account. Approvals are never executed from the inbox.",
     id: "Titik kecil di avatar menunjukkan keadaan agen tiap akun — sedang bekerja, selesai, mungkin macet (dugaan), atau menunggu persetujuan. Lonceng di rail kiri menghitung akun yang membutuhkanmu; ketuk satu untuk membuka akun itu. Persetujuan tidak pernah dieksekusi dari kotak keputusan.",
+  },
+  // Per-account HTTP/SOCKS5 proxy (account sheet + status strip).
+  proxySection: { en: "Proxy", id: "Proxy" },
+  proxyHostPlaceholder: { en: "e.g. 203.0.113.10", id: "mis. 203.0.113.10" },
+  test: { en: "Test", id: "Uji" },
+  clearProxy: { en: "Clear proxy", id: "Hapus proxy" },
+  retry: { en: "Retry", id: "Coba lagi" },
+  testingProxy: { en: "Testing proxy…", id: "Menguji proxy…" },
+  savingProxy: { en: "Saving proxy…", id: "Menyimpan proxy…" },
+  proxyTestOk: { en: "Exit IP {ip} · {ms} ms", id: "Exit IP {ip} · {ms} ms" },
+  proxyTestFailed: { en: "Proxy test failed.", id: "Tes proxy gagal." },
+  proxySaved: {
+    en: "Proxy saved. Checking it now…",
+    id: "Proxy tersimpan. Sedang dicek…",
+  },
+  proxyCleared: {
+    en: "Proxy removed — direct connection.",
+    id: "Proxy dihapus — koneksi langsung.",
   },
 };
 

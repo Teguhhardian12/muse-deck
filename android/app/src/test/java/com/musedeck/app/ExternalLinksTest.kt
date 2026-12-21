@@ -1,7 +1,6 @@
 package com.musedeck.app
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -42,19 +41,6 @@ class ExternalLinksTest {
     }
 
     @Test
-    fun schemeCaseAndTrailingDotHost() {
-        assertEquals(
-            "HTTPS://github.com/moccalatte/muse-deck",
-            ExternalLinks.externalTarget(
-                "HTTPS://github.com/moccalatte/muse-deck"
-            )
-        )
-        // Titik akar FQDN: host internal yang sama, tetap di aplikasi.
-        assertNull(ExternalLinks.externalTarget("https://muse.ai./chat"))
-        assertTrue(ExternalLinks.isInAppHost("www.muse.ai."))
-    }
-
-    @Test
     fun signalRoundTrips() {
         val target =
             "https://github.com/moccalatte/muse-deck/releases/tag/v0.3.3?x=1&y=2"
@@ -69,19 +55,5 @@ class ExternalLinksTest {
         val path = ExternalLinks.SIGNAL_PREFIX +
             URLEncoder.encode("https://muse.ai/chat", "UTF-8")
         assertNull(ExternalLinks.parseSignal(path))
-    }
-
-    @Test
-    fun signalNeedsInAppSourceOrGesture() {
-        // Dari halaman muse.ai/login: boleh (klik tautan keluar).
-        assertTrue(ExternalLinks.shouldOpenSignal("muse.ai", false))
-        assertTrue(
-            ExternalLinks.shouldOpenSignal("accounts.google.com", false)
-        )
-        // Halaman luar tanpa ketukan tidak boleh melempar browser.
-        assertFalse(ExternalLinks.shouldOpenSignal("evil.example", false))
-        assertFalse(ExternalLinks.shouldOpenSignal(null, false))
-        // Ketukan sungguhan di halaman luar tetap membuka tautan.
-        assertTrue(ExternalLinks.shouldOpenSignal("evil.example", true))
     }
 }

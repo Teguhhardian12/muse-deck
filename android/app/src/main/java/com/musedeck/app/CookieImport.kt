@@ -55,11 +55,7 @@ private fun checkedCookie(
         throw CookieImportException("Nilai cookie \"$n\" tidak valid.")
     }
     val p = path?.trim().orEmpty().ifEmpty { "/" }
-    // ';' di path adalah injeksi atribut Set-Cookie (mis.
-    // "/;Domain=evil.example") saat header suntik dibangun.
-    if (!p.startsWith("/") ||
-        p.any { it.isISOControl() || it.isWhitespace() || it == ';' }
-    ) {
+    if (!p.startsWith("/") || p.any { it.isISOControl() || it.isWhitespace() }) {
         throw CookieImportException("Path cookie \"$n\" tidak valid.")
     }
     return ImportedCookie(n, v, checkedDomain(domain), p)

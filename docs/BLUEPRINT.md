@@ -1,3 +1,5 @@
+<!-- FORK NOTE: upstream described a global VPN/route design. This fork removed the global VPN route (WireGuard/VLESS/SSH/manual, wireproxy/xray sidecars, VPN profiles) and replaced it with per-account HTTP/SOCKS5 proxies (see README + src/proxy.rs + AccountRoute in src/lib.rs). Parts of this document about VPN/route/profiles are historical. -->
+
 # Blueprint — Muse Deck
 
 ## Architecture

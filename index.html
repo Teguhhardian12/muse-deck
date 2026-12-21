@@ -9,10 +9,10 @@
 <body>
 <!-- Ultra-compact desktop shell (single density, no Comfortable
      mode): 44px icon rail, 200px column whose panel switches
-     between Accounts / Internet route / Privacy / Settings, 36px
-     top bar, 22px status strip. The account page gets the rest.
-     Narrow windows: the column becomes a drawer over the page,
-     opened with the ☰ button; the rail stays put. -->
+     between Accounts / Privacy / Settings, 36px top bar, 22px
+     status strip. The account page gets the rest. Narrow windows:
+     the column becomes a drawer over the page, opened with the ☰
+     button; the rail stays put. -->
 <div id="app">
   <div id="drawer-scrim" class="hidden" aria-hidden="true"></div>
 
@@ -21,10 +21,6 @@
     <button id="rail-accounts" class="rail-btn active" type="button" data-panel="accounts"
       data-i18n-aria="accounts" data-i18n-title="accounts" aria-label="Accounts" title="Accounts">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><path d="M16 5.4a3.2 3.2 0 0 1 0 5.9M17.8 15.3c1.6.7 2.5 2.1 2.8 4.2"/></svg>
-    </button>
-    <button id="rail-route" class="rail-btn" type="button" data-panel="route"
-      data-i18n-aria="internetRoute" data-i18n-title="internetRoute" aria-label="Internet route" title="Internet route">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.3 2.4 3.4 5.2 3.4 8.5s-1.1 6.1-3.4 8.5c-2.3-2.4-3.4-5.2-3.4-8.5s1.1-6.1 3.4-8.5z"/></svg>
     </button>
     <button id="rail-privacy" class="rail-btn" type="button" data-panel="privacy"
       data-i18n-aria="privacyIsolation" data-i18n-title="privacyIsolation" aria-label="Privacy isolation" title="Privacy isolation">
@@ -45,7 +41,7 @@
   <header id="topbar">
     <button id="drawer-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="sidebar" data-i18n-aria="menuLabel" data-i18n-title="menuLabel" aria-label="Menu" title="Menu"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
     <span class="app-name">Muse Deck</span>
-    <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to re-check the public IP">…</button>
+    <button id="ip-chip" class="ip-chip" data-i18n-title="ipChipTitle" title="Click to manage the active account's proxy">…</button>
     <div class="nav-btns">
       <button id="nav-back" class="icon-btn" data-i18n-aria="back" data-i18n-title="back" aria-label="Back" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
       <button id="nav-forward" class="icon-btn" data-i18n-aria="forward" data-i18n-title="forward" aria-label="Forward" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
@@ -113,115 +109,21 @@
       </div>
     </section>
 
-    <!-- Internet route panel -->
-    <section id="panel-route" class="panel hidden" data-i18n-aria="internetRoute" aria-label="Internet route">
-      <div class="panel-head">
-        <h2 data-i18n="internetRoute">Internet route</h2>
-        <span id="route-dot" class="dot dot-off" aria-hidden="true"></span>
-      </div>
-      <p id="route-status" class="route-status" data-i18n="loading">Loading…</p>
-      <p id="route-ip" class="route-ip"></p>
-      <p id="route-message" class="route-message"></p>
-
-      <div id="route-actions" class="row-gap hidden">
-        <button id="route-retry" class="btn btn-primary" data-i18n="tryAgain">Try again</button>
-        <button id="route-reimport" class="btn btn-primary hidden" data-i18n="reimportConf">Re-import .conf</button>
-        <button id="route-direct" class="btn btn-secondary" data-i18n="useDirect">Use Direct</button>
-      </div>
-
-      <div class="switch-row">
-        <label for="vpn-switch"><strong>VPN</strong><small data-i18n="vpnSub">One click. Every account's IP changes.</small></label>
-        <button id="vpn-switch" class="switch" role="switch" aria-checked="false" data-i18n-aria="vpnSwitchLabel" aria-label="Turn VPN on or off"><span class="thumb"></span></button>
-      </div>
-
-      <label class="field-label" for="profile-select" data-i18n="vpnProfile">VPN location / profile</label>
-      <select id="profile-select"></select>
-      <div class="row-gap">
-        <button id="import-profile" class="btn btn-secondary" data-i18n="importConf">Import .conf</button>
-        <button id="profile-help" class="btn btn-ghost" data-i18n="howToConf">How to get a .conf</button>
-      </div>
-      <ul id="profile-list" class="profile-list"></ul>
-
-      <details id="manual-box">
-        <summary data-i18n="manualProxy">Or use a manual proxy</summary>
-        <div class="manual-form">
-          <div class="segmented" role="group" data-i18n-aria="proxyType" aria-label="Proxy type">
-            <button id="manual-type-socks5" class="seg active" type="button">SOCKS5</button>
-            <button id="manual-type-http" class="seg" type="button">HTTP</button>
-          </div>
-          <label class="field-label" for="manual-host" data-i18n="host">Host</label>
-          <input id="manual-host" type="text" placeholder="e.g. 203.0.113.10" autocomplete="off" spellcheck="false">
-          <label class="field-label" for="manual-port" data-i18n="port">Port</label>
-          <input id="manual-port" type="number" min="1" max="65535" placeholder="1080">
-          <label class="field-label" for="manual-user" data-i18n="usernameIfAny">Username (if any)</label>
-          <input id="manual-user" type="text" autocomplete="off" spellcheck="false">
-          <label class="field-label" for="manual-pass" data-i18n="passwordIfAny">Password (if any)</label>
-          <input id="manual-pass" type="password" autocomplete="off" data-i18n-placeholder="passwordKeepSaved" placeholder="Leave empty to keep the saved one">
-          <p id="manual-password-note" class="note note-warn hidden" data-i18n="manualPasswordNote">The saved proxy password can no longer be decrypted (stored by an older version). Enter it again here and apply.</p>
-          <button id="manual-apply" class="btn btn-primary btn-block" data-i18n="useProxy">Use this proxy</button>
-          <p class="note" data-i18n="proxyNote">Proxy passwords are stored encrypted. Note: some system webviews ignore proxy authentication.</p>
-        </div>
-      </details>
-
-      <details id="alt-box">
-        <summary data-i18n="otherRoutes">Other route options</summary>
-        <p class="note" data-i18n="otherRoutesNote">Optional extras. The WireGuard VPN above stays the default — most people never need these. Same fail-closed protection applies.</p>
-
-        <label class="field-label" data-i18n="altLinkTitle">VLESS / VMess link</label>
-        <p class="note" data-i18n="altLinkNote">Paste a vless:// or vmess:// link from your own server or provider (TCP/WebSocket + TLS, REALITY, or no TLS). It is stored encrypted on this device only.</p>
-        <textarea id="alt-link" rows="3" spellcheck="false" autocomplete="off" data-i18n-placeholder="altLinkPlaceholder" placeholder="vless://… or vmess://…"></textarea>
-        <label class="field-label" for="alt-name" data-i18n="altNameOptional">Name (optional)</label>
-        <input id="alt-name" type="text" autocomplete="off" spellcheck="false">
-        <button id="alt-add" class="btn btn-primary btn-block" data-i18n="addLinkProfile">Add link profile</button>
-        <ul id="alt-list" class="profile-list"></ul>
-
-        <label class="field-label" data-i18n="sshTitle">SSH tunnel to your VPS</label>
-        <p class="note" data-i18n="sshNote">Route accounts through your own VPS over SSH. Login details are stored encrypted. The server's host key fingerprint is remembered on first connect; if it ever changes, the route is blocked with a warning.</p>
-        <label class="field-label" for="ssh-name" data-i18n="altNameOptional">Name (optional)</label>
-        <input id="ssh-name" type="text" autocomplete="off" spellcheck="false">
-        <label class="field-label" for="ssh-host" data-i18n="sshHost">VPS host</label>
-        <input id="ssh-host" type="text" placeholder="e.g. vps.example.com" autocomplete="off" spellcheck="false">
-        <label class="field-label" for="ssh-port" data-i18n="sshPort">SSH port</label>
-        <input id="ssh-port" type="number" min="1" max="65535" placeholder="22">
-        <label class="field-label" for="ssh-user" data-i18n="sshUsername">SSH username</label>
-        <input id="ssh-user" type="text" autocomplete="off" spellcheck="false">
-        <div class="segmented" role="group" data-i18n-aria="sshAuthMethod" aria-label="SSH sign-in method">
-          <button id="ssh-auth-password" class="seg active" type="button" data-i18n="sshAuthPassword">Password</button>
-          <button id="ssh-auth-key" class="seg" type="button" data-i18n="sshAuthKey">Key file</button>
-        </div>
-        <div id="ssh-password-box">
-          <label class="field-label" for="ssh-pass" data-i18n="sshPassword">SSH password</label>
-          <input id="ssh-pass" type="password" autocomplete="off">
-        </div>
-        <div id="ssh-key-box" class="hidden">
-          <div class="row-gap">
-            <button id="ssh-key-pick" class="btn btn-secondary" data-i18n="sshKeyPick">Choose private key file…</button>
-            <span id="ssh-key-state" class="note"></span>
-          </div>
-          <label class="field-label" for="ssh-key-pass" data-i18n="sshKeyPassphrase">Key passphrase (if any)</label>
-          <input id="ssh-key-pass" type="password" autocomplete="off">
-        </div>
-        <button id="ssh-add" class="btn btn-primary btn-block" data-i18n="addSshProfile">Add SSH profile</button>
-        <ul id="ssh-list" class="profile-list"></ul>
-      </details>
-      <p id="crypto-warning" class="note note-warn hidden" data-i18n="cryptoWarning">OS keychain encryption is unavailable on this device. VPN configs are stored unencrypted in the app data folder (file permissions restricted). Keep that folder private.</p>
-    </section>
-
     <!-- Privacy panel -->
     <section id="panel-privacy" class="panel privacy hidden" data-i18n-aria="privacyIsolation" aria-label="Privacy isolation">
       <details id="privacy-box" open>
         <summary><span data-i18n="privacyIsolation">Privacy isolation</span> <span id="privacy-summary" class="privacy-summary"></span></summary>
-        <p class="note" data-i18n="privacyNote">What account pages see as your timezone, language and location. Auto follows the VPN location, so the browser never contradicts the exit IP.</p>
+        <p class="note" data-i18n="privacyNote">What account pages see as your timezone, language and location. Auto follows the active account's proxy location, so the browser never contradicts the exit IP.</p>
         <label class="field-label" for="iso-tz-mode" data-i18n="timezone">Timezone</label>
         <select id="iso-tz-mode">
-          <option value="auto" data-i18n="autoFollowVpn">Auto — follow VPN location</option>
+          <option value="auto" data-i18n="autoFollowVpn">Auto — follow proxy location</option>
           <option value="custom" data-i18n="custom">Custom…</option>
           <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
         <select id="iso-tz-custom" class="hidden" data-i18n-aria="customTimezone" aria-label="Custom timezone"></select>
         <label class="field-label" for="iso-lang-mode" data-i18n="pageLanguage">Language pages see</label>
         <select id="iso-lang-mode">
-          <option value="auto" data-i18n="autoFollowVpn">Auto — follow VPN location</option>
+          <option value="auto" data-i18n="autoFollowVpn">Auto — follow proxy location</option>
           <option value="custom" data-i18n="custom">Custom…</option>
           <option value="system" data-i18n="systemNoSpoof">System (no spoof)</option>
         </select>
@@ -229,16 +131,16 @@
         <label class="field-label" for="iso-geo" data-i18n="geolocation">Location (geolocation)</label>
         <select id="iso-geo">
           <option value="block" data-i18n="geoBlock">Block — never share</option>
-          <option value="fake" data-i18n="geoFake">Fake — VPN city</option>
+          <option value="fake" data-i18n="geoFake">Fake — proxy city</option>
           <option value="system" data-i18n="geoSystem">System — real location</option>
         </select>
         <label class="check-row" for="iso-webrtc">
           <input id="iso-webrtc" type="checkbox" checked>
-          <span data-i18n="blockWebrtc">Block WebRTC (stops IP leaks around the route)</span>
+          <span data-i18n="blockWebrtc">Block WebRTC (stops IP leaks around the proxy)</span>
         </label>
         <p class="note" id="iso-effective"></p>
         <label class="field-label" data-i18n="micCamera">Microphone &amp; camera</label>
-        <p class="note" data-i18n="micCameraNote">Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the route.</p>
+        <p class="note" data-i18n="micCameraNote">Pages ask first: you choose Allow once, Always allow for the account, or Block. WebRTC stays blocked either way, so voice input cannot leak your IP around the proxy.</p>
         <div id="media-permissions"></div>
         <p class="note" data-i18n="accountTimezoneNote">Note: each Muse account also has its own timezone stored on Muse's servers. Change that in the account's Muse settings too — this app cannot change it for you.</p>
       </details>
@@ -289,18 +191,11 @@
           <input id="set-close-tray" type="checkbox">
           <span data-i18n="closeToTray">Close button hides to tray (instead of quitting)</span>
         </label>
-        <label class="field-label" for="set-hotkey" data-i18n="hotkeyLabel">Global hotkey: toggle VPN</label>
-        <select id="set-hotkey">
-          <option value="ctrl+alt+v">Ctrl+Alt+V</option>
-          <option value="ctrl+shift+v">Ctrl+Shift+V</option>
-          <option value="alt+v">Alt+V</option>
-          <option value="off" data-i18n="off">Off</option>
-        </select>
         <div class="row-gap">
           <button id="backup-export" class="btn btn-secondary" data-i18n="exportBackup">Export backup…</button>
           <button id="backup-import" class="btn btn-secondary" data-i18n="importBackup">Import backup…</button>
         </div>
-        <p class="note" data-i18n-html="backupNote">Backups are encrypted with your password (accounts, VPN profiles, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.</p>
+        <p class="note" data-i18n-html="backupNote">Backups are encrypted with your password (accounts, proxies, settings). Muse sign-in sessions are <strong>not</strong> included — after importing elsewhere you sign in again.</p>
         <div class="row-gap">
           <button id="lock-set" class="btn btn-secondary" data-i18n="setAppLock">Set app lock…</button>
           <button id="lock-now" class="btn btn-ghost hidden" data-i18n="lockNow">Lock now</button>
@@ -322,7 +217,7 @@
         </div>
         <label class="check-row" for="set-notifications">
           <input id="set-notifications" type="checkbox" checked>
-          <span data-i18n="notificationsLabel">System notifications (route drop/reconnect, update, download finished)</span>
+          <span data-i18n="notificationsLabel">System notifications (proxy drop/reconnect, update, download finished)</span>
         </label>
         <label class="check-row" for="set-notification-sound">
           <input id="set-notification-sound" type="checkbox">

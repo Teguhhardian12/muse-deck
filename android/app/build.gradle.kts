@@ -26,8 +26,8 @@ android {
         applicationId = "com.musedeck.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "0.3.7"
+        versionCode = 18
+        versionName = "0.4.0-fork"
     }
 
     signingConfigs {
@@ -101,13 +101,11 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
+    // Drawer menu kiri (☰): geser tepi, ketuk luar untuk menutup.
+    implementation("androidx.drawerlayout:drawerlayout:1.2.0")
     implementation("androidx.webkit:webkit:1.12.1")
     // Cek pembaruan berkala + notifikasi sopan (opt-in pengguna).
     implementation("androidx.work:work-runtime-ktx:2.9.1")
-    // Official WireGuard embeddable tunnel library (Apache-2.0).
-    // Latest stable on Maven Central at time of writing; do not downgrade
-    // to the 2021 builds.
-    implementation("com.wireguard.android:tunnel:1.0.20260102")
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
 
     testImplementation("junit:junit:4.13.2")

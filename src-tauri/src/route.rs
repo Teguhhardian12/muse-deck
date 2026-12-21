@@ -1,66 +1,12 @@
-//! Route state machine (pure, unit-tested).
+//! Per-account proxy route state machine (pure, unit-tested).
 //!
-//! The route is global for the whole app, never per account. The core
-//! safety rule: while a VPN/manual route is desired but not yet verified
-//! (tunnel up + public IP proven changed), account traffic stays blocked.
-//! `Connected` is only reachable through `Verified`.
+//! Every account has its own upstream: none (Direct) or one HTTP/SOCKS5
+//! proxy. The core safety rule is unchanged: while a proxy route is
+//! desired but not yet verified (proxy answers + public IP proven
+//! changed), that account's traffic stays blocked. `Connected` is only
+//! reachable through `Verified`.
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    tag = "kind"
-)]
-pub enum RoutePref {
-    #[default]
-    Direct,
-    Vpn,
-    Manual {
-        proxy_type: String, // "socks5" | "http"
-        host: String,
-        port: u16,
-        username: String,
-    },
-    /// Optional VLESS/VMess route via the bundled Xray core.
-    /// `profile_id` points at an alt profile in the store; the link
-    /// itself stays in the encrypted vault.
-    Xray {
-        profile_id: String,
-    },
-    /// Optional SSH tunnel route to the user's own VPS.
-    Ssh {
-        profile_id: String,
-    },
-}
-
-impl RoutePref {
-    pub fn is_direct(&self) -> bool {
-        matches!(self, RoutePref::Direct)
-    }
-
-    /// Short stable kind label for status/diagnostics ("direct",
-    /// "vpn", "manual", "xray", "ssh"). Never contains secrets.
-    pub fn kind_label(&self) -> &'static str {
-        match self {
-            RoutePref::Direct => "direct",
-            RoutePref::Vpn => "vpn",
-            RoutePref::Manual { .. } => "manual",
-            RoutePref::Xray { .. } => "xray",
-            RoutePref::Ssh { .. } => "ssh",
-        }
-    }
-
-    pub fn alt_profile_id(&self) -> Option<&str> {
-        match self {
-            RoutePref::Xray { profile_id } | RoutePref::Ssh { profile_id } => {
-                Some(profile_id.as_str())
-            }
-            _ => None,
-        }
-    }
-}
+use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,43 +86,6 @@ pub enum HealthAction {
     /// just blocked. Probe failed/direct = really drop.
     CrossCheck,
     Drop,
-}
-
-/// Consecutive stale-pong ticks (monitor ticks every 2 s) tolerated
-/// before cross-checking: ~40 s. Traffic to a truly dead tunnel
-/// fails at the SOCKS layer meanwhile, so nothing leaks by waiting.
-pub const PONG_STALE_TICKS: u32 = 20;
-
-#[derive(Debug, Default)]
-pub struct HealthTracker {
-    stale_ticks: u32,
-}
-
-impl HealthTracker {
-    pub fn observe_process_exited(&mut self) -> HealthAction {
-        self.stale_ticks = 0;
-        HealthAction::Drop
-    }
-
-    pub fn observe_pong(&mut self, ready: bool) -> HealthAction {
-        if ready {
-            self.stale_ticks = 0;
-            return HealthAction::Keep;
-        }
-        self.stale_ticks += 1;
-        if self.stale_ticks >= PONG_STALE_TICKS {
-            // Reset so a successful cross-check gets a full new
-            // tolerance window instead of re-probing every tick.
-            self.stale_ticks = 0;
-            HealthAction::CrossCheck
-        } else {
-            HealthAction::Keep
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.stale_ticks = 0;
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,31 +222,6 @@ mod tests {
         // Late success from the cancelled attempt must not unblock.
         assert_eq!(m.apply(Event::Verified), Phase::Failed);
         assert!(!m.traffic_allowed());
-    }
-
-    #[test]
-    fn stale_pong_alone_never_drops_quickly() {
-        // v0.1.4 dropped after 3 stale checks (~6 s). ICMP loss must
-        // be tolerated far longer, then cross-checked, never dropped
-        // on pong evidence alone.
-        let mut t = HealthTracker::default();
-        for _ in 0..(PONG_STALE_TICKS - 1) {
-            assert_eq!(t.observe_pong(false), HealthAction::Keep);
-        }
-        assert_eq!(t.observe_pong(false), HealthAction::CrossCheck);
-        // After a cross-check the tolerance window restarts.
-        assert_eq!(t.observe_pong(false), HealthAction::Keep);
-        // A fresh pong resets everything.
-        assert_eq!(t.observe_pong(true), HealthAction::Keep);
-        for _ in 0..(PONG_STALE_TICKS - 1) {
-            assert_eq!(t.observe_pong(false), HealthAction::Keep);
-        }
-    }
-
-    #[test]
-    fn process_exit_drops_immediately() {
-        let mut t = HealthTracker::default();
-        assert_eq!(t.observe_process_exited(), HealthAction::Drop);
     }
 
     #[test]

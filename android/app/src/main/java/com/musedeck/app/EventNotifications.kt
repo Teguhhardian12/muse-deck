@@ -14,32 +14,28 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 /**
- * Notifikasi sistem untuk peristiwa aplikasi: VPN putus/terhubung
+ * Notifikasi sistem untuk peristiwa aplikasi: Proxy putus/terhubung
  * kembali dan download selesai (folder custom). Suara opsional,
- * bawaan menyala. Channel bersuara dan senyap dipisah karena setelan
+ * bawaan mati. Channel bersuara dan senyap dipisah karena setelan
  * suara channel Android tidak bisa diubah sesudah dibuat.
  *
  * Tidak ada notifikasi tanpa izin POST_NOTIFICATIONS dari pengguna,
  * dan tiap jenis bisa dimatikan di dialog Notifikasi….
  */
 object EventNotifications {
-    private const val ID_VPN = 3001
+    private const val ID_PROXY = 3001
     private const val ID_DOWNLOAD = 3002
-    private const val ID_AGENT_BASE = 4000
 
-    /** Extra intent: buka akun ini (dari notifikasi radar). */
-    const val EXTRA_OPEN_ACCOUNT_ID = "openAccountId"
-
-    fun notifyVpnDropped(context: Context, store: Store) {
-        if (!store.notifyVpnEvents) return
+    fun notifyProxyDropped(context: Context, store: Store) {
+        if (!store.notifyProxyEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn_alert",
-            channelName = if (id) "Status VPN" else "VPN status",
+            context, store, ID_PROXY, channelBase = "vpn",
+            channelName = if (id) "Status Proxy" else "Proxy status",
             title = if (id) {
-                "VPN gagal/terputus — trafik diblokir"
+                "Proxy gagal/terputus — trafik diblokir"
             } else {
-                "VPN failed/dropped — traffic blocked"
+                "Proxy failed/dropped — traffic blocked"
             },
             body = if (id) {
                 "Tunnel putus. Muse Deck memblokir trafik akun supaya " +
@@ -54,13 +50,13 @@ object EventNotifications {
         )
     }
 
-    fun notifyVpnReconnected(context: Context, store: Store) {
-        if (!store.notifyVpnEvents) return
+    fun notifyProxyReconnected(context: Context, store: Store) {
+        if (!store.notifyProxyEvents) return
         val id = indonesian(store)
         post(
-            context, store, ID_VPN, channelBase = "vpn_info",
-            channelName = if (id) "Status VPN" else "VPN status",
-            title = if (id) "VPN terhubung kembali" else "VPN reconnected",
+            context, store, ID_PROXY, channelBase = "vpn",
+            channelName = if (id) "Status Proxy" else "Proxy status",
+            title = if (id) "Proxy terhubung kembali" else "Proxy reconnected",
             body = if (id) {
                 "Tunnel naik lagi dan IP terverifikasi berganti."
             } else {
@@ -122,7 +118,7 @@ object EventNotifications {
         val id = indonesian(store)
         val manager = NotificationManagerCompat.from(context)
         val channel = NotificationChannel(
-            "downloads_progress",
+            "downloads",
             if (id) "Download" else "Downloads",
             NotificationManager.IMPORTANCE_LOW
         )
@@ -130,7 +126,7 @@ object EventNotifications {
         manager.createNotificationChannel(channel)
         val percent = (done * 100 / total).toInt().coerceIn(0, 100)
         val notification = NotificationCompat.Builder(
-            context, "downloads_progress"
+            context, "downloads"
         )
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(
@@ -147,104 +143,6 @@ object EventNotifications {
         } catch (e: SecurityException) {
             // Izin dicabut: diam saja.
         }
-    }
-
-    /**
-     * Cabut notifikasi progress download. Wajib dipanggil saat
-     * download gagal/dibatalkan dan saat notifikasi download
-     * dimatikan di tengah jalan: notifikasi ongoing tanpa ini
-     * nyangkut selamanya di panel notifikasi.
-     */
-    fun cancelDownloadProgress(context: Context) {
-        try {
-            NotificationManagerCompat.from(context).cancel(ID_DOWNLOAD)
-        } catch (e: Exception) {
-            // Panel notifikasi tidak tersedia: tidak ada yang nyangkut.
-        }
-    }
-
-    /**
-     * Radar agent: selesai / diduga macet / menunggu persetujuan.
-     * Ketuk notifikasi hanya membuka akun itu di Muse Deck.
-     * Persetujuan TIDAK PERNAH bisa diklik dari notifikasi —
-     * keputusan tetap di halaman Muse akun tersebut.
-     */
-    fun notifyAgentEvent(
-        context: Context,
-        store: Store,
-        accountId: String,
-        accountName: String,
-        event: AgentEvent
-    ) {
-        if (!store.notifyAgentEvents) return
-        val id = indonesian(store)
-        val title = when (event) {
-            AgentEvent.DONE -> if (id) {
-                "$accountName selesai"
-            } else {
-                "$accountName is done"
-            }
-            AgentEvent.WAITING_APPROVAL -> if (id) {
-                "$accountName menunggu persetujuanmu"
-            } else {
-                "$accountName is waiting for your approval"
-            }
-            AgentEvent.STUCK_SUSPECTED -> if (id) {
-                "$accountName diduga macet"
-            } else {
-                "$accountName may be stuck"
-            }
-        }
-        val body = when (event) {
-            AgentEvent.DONE -> if (id) {
-                "Agent di akun ini berhenti bekerja. Ketuk untuk " +
-                    "membuka akunnya dan melihat hasilnya."
-            } else {
-                "The agent on this account stopped working. Tap " +
-                    "to open the account and see the result."
-            }
-            AgentEvent.WAITING_APPROVAL -> if (id) {
-                "Halaman akun ini menunggu keputusanmu. Ketuk " +
-                    "untuk membuka akunnya; persetujuan hanya bisa " +
-                    "diklik di halaman itu sendiri."
-            } else {
-                "This account's page is waiting for your " +
-                    "decision. Tap to open the account; approval " +
-                    "can only be tapped on that page itself."
-            }
-            AgentEvent.STUCK_SUSPECTED -> if (id) {
-                "Agent bekerja lama tanpa perubahan halaman. " +
-                    "Ketuk untuk memeriksa akunnya."
-            } else {
-                "The agent has been working a long time with " +
-                    "no page change. Tap to check the account."
-            }
-        }
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_OPEN_ACCOUNT_ID, accountId)
-        }
-        // Id per akun: peristiwa akun lain tidak menimpa yang ini.
-        val notificationId = ID_AGENT_BASE +
-            (accountId.hashCode() and 0x3FF)
-        post(
-            context, store, notificationId,
-            channelBase = "agent_events",
-            channelName = if (id) "Status agent" else "Agent status",
-            title = title, body = body,
-            priority = if (event == AgentEvent.WAITING_APPROVAL) {
-                NotificationCompat.PRIORITY_HIGH
-            } else {
-                NotificationCompat.PRIORITY_DEFAULT
-            },
-            importance = if (event == AgentEvent.WAITING_APPROVAL) {
-                NotificationManager.IMPORTANCE_HIGH
-            } else {
-                NotificationManager.IMPORTANCE_DEFAULT
-            },
-            contentIntent = intent
-        )
     }
 
     private fun indonesian(store: Store): Boolean =

@@ -25,25 +25,23 @@ data class Account(
     var sessionStatus: SessionStatus = SessionStatus.NOT_OPENED,
     /** WebView dimatikan hemat RAM; sesi profil tetap tersimpan. */
     var sleeping: Boolean = false,
-    /** Pin: selalu di atas daftar hub akun. */
-    var pinned: Boolean = false
+    /** Proxy upstream akun ini. null = langsung (tanpa proxy). */
+    var proxy: AccountProxy? = null
 )
-
-/** Profil VPN: metadata aman untuk UI. Isi .conf tidak ada di sini. */
-data class VpnProfile(val id: String, var name: String, val endpoint: String)
 
 /**
  * Penyimpanan lokal Muse Deck Android.
  *
- * - Daftar akun/profil + keadaan terakhir: SharedPreferences (tanpa rahasia).
- * - Isi `.conf`: file terenkripsi AES-GCM di filesDir/profiles/, kunci di
- *   Android Keystore (tidak bisa diekspor dari perangkat).
- * - PrivateKey tidak pernah masuk SharedPreferences, log, atau UI.
+ * - Daftar akun + keadaan terakhir: SharedPreferences (tanpa rahasia;
+ *   proxy hanya jenis/host/port/username).
+ * - Password proxy + cookie sesi impor: file terenkripsi AES-GCM di
+ *   filesDir/proxies/ dan filesDir/cookies/, kunci di Android Keystore.
+ * - Password tidak pernah masuk SharedPreferences, log, atau UI.
  */
 class Store(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("musedeck", Context.MODE_PRIVATE)
-    private val profilesDir = File(appContext.filesDir, "profiles").apply { mkdirs() }
+    private val proxiesDir = File(appContext.filesDir, "proxies").apply { mkdirs() }
     private val cookiesDir = File(appContext.filesDir, "cookies").apply { mkdirs() }
 
     // ---------- akun ----------
@@ -51,35 +49,34 @@ class Store(context: Context) {
         val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return mutableListOf()
         return try {
             val arr = JSONArray(raw)
-            // Satu entri rusak dilewati, bukan membuang semua akun:
-            // daftar kosong akan ditimpa akun bawaan dan akun lain
-            // hilang permanen.
-            val result = mutableListOf<Account>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", "")
-                if (id.isBlank() || result.any { it.id == id }) continue
-                result.add(
-                    Account(
-                        id,
-                        sanitizeName(o.optString("name"), "Akun"),
-                        // Email rusak/tidak dikenal dibuang, bukan ditebak.
-                        normalizeEmail(o.optString("email", "")) ?: "",
-                        o.optBoolean("emailAutofill", true),
-                        o.optLong("lastActiveMs", 0L),
-                        SessionStatus.entries.firstOrNull {
-                            it.name == o.optString("sessionStatus", "")
-                        } ?: SessionStatus.NOT_OPENED,
-                        o.optBoolean("sleeping", false),
-                        // Data lama tanpa field pin = belum di-pin.
-                        o.optBoolean("pinned", false)
-                    )
+            MutableList(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                Account(
+                    o.getString("id"),
+                    sanitizeName(o.optString("name"), "Akun"),
+                    // Email rusak/tidak dikenal dibuang, bukan ditebak.
+                    normalizeEmail(o.optString("email", "")) ?: "",
+                    o.optBoolean("emailAutofill", true),
+                    o.optLong("lastActiveMs", 0L),
+                    SessionStatus.entries.firstOrNull {
+                        it.name == o.optString("sessionStatus", "")
+                    } ?: SessionStatus.NOT_OPENED,
+                    o.optBoolean("sleeping", false),
+                    parseAccountProxy(o)
                 )
             }
-            result
         } catch (e: Exception) {
             mutableListOf()
         }
+    }
+
+    private fun parseAccountProxy(o: JSONObject): AccountProxy? {
+        val kind = o.optString("proxyKind", "")
+        val host = o.optString("proxyHost", "")
+        val port = o.optInt("proxyPort", 0)
+        val username = o.optString("proxyUsername", "")
+        if (ProxyRules.validate(kind, host, port, username) != null) return null
+        return AccountProxy(kind.trim().lowercase(), host.trim(), port, username)
     }
 
     fun saveAccounts(accounts: List<Account>) {
@@ -94,15 +91,23 @@ class Store(context: Context) {
                     .put("lastActiveMs", a.lastActiveMs)
                     .put("sessionStatus", a.sessionStatus.name)
                     .put("sleeping", a.sleeping)
-                    .put("pinned", a.pinned)
+                    .apply {
+                        val px = a.proxy
+                        if (px != null) {
+                            put("proxyKind", px.kind)
+                            put("proxyHost", px.host)
+                            put("proxyPort", px.port)
+                            put("proxyUsername", px.username)
+                        }
+                    }
             )
         }
-        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).commit()
+        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
     }
 
     var activeAccountId: String?
         get() = prefs.getString(KEY_ACTIVE_ACCOUNT, null)
-        set(value) { prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).commit() }
+        set(value) = prefs.edit().putString(KEY_ACTIVE_ACCOUNT, value).apply()
 
     // ---------- cookie sesi impor (terenkripsi per akun) ----------
     // Nilai cookie tidak pernah ke SharedPreferences/log/UI. File
@@ -113,29 +118,14 @@ class Store(context: Context) {
         return File(cookiesDir, "$safe.enc")
     }
 
-    /**
-     * Tulis file rahasia secara atomik: tulis ke file sementara lalu
-     * rename. Aplikasi yang mati di tengah writeText lama bisa
-     * meninggalkan blob terpotong yang gagal dekripsi selamanya.
-     */
-    private fun writeSecretFile(file: File, blob: String) {
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(blob)
-        tmp.setReadable(false, false)
-        tmp.setReadable(true, true)
-        tmp.setWritable(false, false)
-        tmp.setWritable(true, true)
-        if (!tmp.renameTo(file)) {
-            // Rename lintas filesystem tidak terjadi di filesDir yang
-            // sama; fallback tulis langsung daripada gagal total.
-            file.writeText(blob)
-            tmp.delete()
-        }
-    }
-
     fun saveAccountCookies(accountId: String, cookies: List<ImportedCookie>) {
         val blob = Crypto.encrypt(keystoreKey(), serializeCookies(cookies))
-        writeSecretFile(cookieFile(accountId), blob)
+        val file = cookieFile(accountId)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     /** Cookie tersimpan akun ini; kosong bila tidak ada/rusak. */
@@ -156,88 +146,38 @@ class Store(context: Context) {
         cookieFile(accountId).delete()
     }
 
-    // ---------- profil VPN ----------
-    fun loadProfiles(): MutableList<VpnProfile> {
-        val raw = prefs.getString(KEY_PROFILES, null) ?: return mutableListOf()
+    // ---------- password proxy per akun (terenkripsi) ----------
+    private fun proxyFile(accountId: String): File {
+        val safe = accountId.replace(Regex("[^A-Za-z0-9-]"), "")
+        return File(proxiesDir, "$safe.enc")
+    }
+
+    fun saveAccountProxyPassword(accountId: String, password: String) {
+        val blob = Crypto.encrypt(keystoreKey(), password)
+        val file = proxyFile(accountId)
+        file.writeText(blob)
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
+    }
+
+    /** Password proxy akun ini; null bila tidak ada / tidak bisa dibuka. */
+    fun loadAccountProxyPassword(accountId: String): String? {
+        val file = proxyFile(accountId)
+        if (!file.exists()) return null
         return try {
-            val arr = JSONArray(raw)
-            val result = mutableListOf<VpnProfile>()
-            for (i in 0 until arr.length()) {
-                val o = arr.optJSONObject(i) ?: continue
-                val id = o.optString("id", "")
-                if (id.isBlank() || result.any { it.id == id }) continue
-                result.add(
-                    VpnProfile(
-                        id,
-                        sanitizeName(o.optString("name"), "Profil VPN"),
-                        o.optString("endpoint", "")
-                    )
-                )
-            }
-            result
+            Crypto.decrypt(keystoreKey(), file.readText())
         } catch (e: Exception) {
-            mutableListOf()
+            null
         }
     }
 
-    private fun saveProfiles(profiles: List<VpnProfile>) {
-        val arr = JSONArray()
-        for (p in profiles) {
-            arr.put(
-                JSONObject()
-                    .put("id", p.id)
-                    .put("name", p.name)
-                    .put("endpoint", p.endpoint)
-            )
-        }
-        prefs.edit().putString(KEY_PROFILES, arr.toString()).commit()
-    }
+    fun hasAccountProxyPassword(accountId: String): Boolean = proxyFile(accountId).exists()
 
-    /**
-     * Simpan profil baru dari teks .conf yang SUDAH lolos parser.
-     * Teks dienkripsi sebelum menyentuh disk.
-     */
-    fun addProfile(name: String, confText: String, endpointSummary: String): VpnProfile {
-        val profile = VpnProfile(
-            id = UUID.randomUUID().toString(),
-            name = sanitizeName(name, "Profil VPN"),
-            endpoint = endpointSummary
-        )
-        val blob = Crypto.encrypt(keystoreKey(), confText)
-        writeSecretFile(profileFile(profile.id), blob)
-        val profiles = loadProfiles()
-        profiles.add(profile)
-        saveProfiles(profiles)
-        return profile
+    fun deleteAccountProxyPassword(accountId: String) {
+        proxyFile(accountId).delete()
     }
-
-    fun renameProfile(id: String, newName: String) {
-        val profiles = loadProfiles()
-        profiles.firstOrNull { it.id == id }?.name = sanitizeName(newName, "Profil VPN")
-        saveProfiles(profiles)
-    }
-
-    fun deleteProfile(id: String) {
-        // Daftar dulu, file belakangan: mati di tengah jalan
-        // meninggalkan file yatim (tidak berbahaya), bukan profil
-        // terdaftar yang config-nya hilang.
-        saveProfiles(loadProfiles().filter { it.id != id })
-        if (selectedProfileId == id) selectedProfileId = null
-        profileFile(id).delete()
-    }
-
-    /** Baca + dekripsi .conf. Hanya untuk membangun tunnel; jangan tampilkan. */
-    fun readConfText(id: String): String {
-        val file = profileFile(id)
-        if (!file.exists()) {
-            throw WgConfException("File config profil ini hilang. Import ulang file .conf.")
-        }
-        return Crypto.decrypt(keystoreKey(), file.readText())
-    }
-
-    var selectedProfileId: String?
-        get() = prefs.getString(KEY_SELECTED_PROFILE, null)
-        set(value) { prefs.edit().putString(KEY_SELECTED_PROFILE, value).commit() }
 
     // ---------- privacy isolation ----------
     var isolation: IsolationSettings
@@ -247,14 +187,12 @@ class Store(context: Context) {
             langMode = parseMode(prefs.getString(KEY_LANG_MODE, null)),
             langCustom = prefs.getString(KEY_LANG_CUSTOM, null) ?: "en-SG"
         )
-        set(value) {
-            prefs.edit()
+        set(value) = prefs.edit()
             .putString(KEY_TZ_MODE, value.tzMode.name)
             .putString(KEY_TZ_CUSTOM, value.tzCustom)
             .putString(KEY_LANG_MODE, value.langMode.name)
             .putString(KEY_LANG_CUSTOM, value.langCustom)
-            .commit()
-        }
+            .apply()
 
     private fun parseMode(raw: String?): IsolationMode =
         IsolationMode.entries.firstOrNull { it.name == raw } ?: IsolationMode.AUTO
@@ -308,12 +246,12 @@ class Store(context: Context) {
     // privacy isolation di atas. Null = belum memilih (default sistem).
     var uiLanguageRaw: String?
         get() = prefs.getString(KEY_UI_LANGUAGE, null)
-        set(value) { prefs.edit().putString(KEY_UI_LANGUAGE, value).commit() }
+        set(value) = prefs.edit().putString(KEY_UI_LANGUAGE, value).apply()
 
     /** Tour selesai atau dilewati; tidak ditampilkan paksa lagi. */
     var onboardingTourDone: Boolean
         get() = prefs.getBoolean(KEY_ONBOARDING_DONE, false)
-        set(value) { prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).commit() }
+        set(value) = prefs.edit().putBoolean(KEY_ONBOARDING_DONE, value).apply()
 
     /**
      * True bila sudah ada data dari pemakaian sebelumnya (pengguna lama
@@ -324,10 +262,6 @@ class Store(context: Context) {
         prefs.contains(KEY_ACCOUNTS) || prefs.contains(KEY_PROFILES) ||
             prefs.contains(KEY_VPN_DESIRED) || prefs.contains(KEY_TZ_MODE) ||
             prefs.contains(KEY_LANG_MODE) ||
-            prefs.contains(KEY_UI_LANGUAGE) ||
-            prefs.contains(KEY_ONBOARDING_DONE) ||
-            prefs.contains(KEY_DOWNLOAD_TREE) ||
-            prefs.contains(KEY_RECENT_DOWNLOADS) ||
             prefs.all.keys.any { isMediaPermissionKey(it) }
 
     // ---------- pembaruan ----------
@@ -363,11 +297,11 @@ class Store(context: Context) {
         get() = prefs.getString(KEY_DOWNLOAD_TREE, null)
         set(value) = prefs.edit().putString(KEY_DOWNLOAD_TREE, value).apply()
 
-    /** Notifikasi VPN putus/terhubung kembali. Bawaan nyala (tetap
+    /** Notifikasi proxy putus/terhubung kembali. Bawaan nyala (tetap
      *  butuh izin notifikasi Android dari pengguna). */
-    var notifyVpnEvents: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_VPN, true)
-        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_VPN, value).apply()
+    var notifyProxyEvents: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFY_PROXY, true)
+        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_PROXY, value).apply()
 
     data class RecentDownload(
         val fileName: String, val location: String,
@@ -381,14 +315,10 @@ class Store(context: Context) {
             ?: return emptyList()
         return try {
             val arr = org.json.JSONArray(raw)
-            // Satu entri rusak dilewati, bukan membuang seluruh
-            // riwayat unduhan.
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val name = o.optString("name")
-                if (name.isEmpty()) return@mapNotNull null
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
                 RecentDownload(
-                    name, o.optString("loc"),
+                    o.optString("name"), o.optString("loc"),
                     o.optString("uri").ifEmpty { null },
                     o.optString("mime").ifEmpty { null },
                     o.optLong("at")
@@ -425,92 +355,10 @@ class Store(context: Context) {
         get() = prefs.getBoolean(KEY_NOTIFY_DOWNLOAD, true)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_DOWNLOAD, value).apply()
 
-    /** Suara notifikasi peristiwa. Bawaan menyala; pilihan eksplisit user menang. */
+    /** Suara notifikasi peristiwa. Bawaan mati (senyap). */
     var notifySound: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, true)
+        get() = prefs.getBoolean(KEY_NOTIFY_SOUND, false)
         set(value) = prefs.edit().putBoolean(KEY_NOTIFY_SOUND, value).apply()
-
-    /**
-     * Notifikasi radar agent: selesai / diduga macet / menunggu
-     * persetujuan. Bawaan menyala (tetap butuh izin notifikasi
-     * Android); ketuk notifikasi hanya membuka akunnya —
-     * persetujuan tidak pernah bisa diklik dari notifikasi.
-     */
-    var notifyAgentEvents: Boolean
-        get() = prefs.getBoolean(KEY_NOTIFY_AGENT, true)
-        set(value) = prefs.edit().putBoolean(KEY_NOTIFY_AGENT, value).apply()
-
-    // ---------- hub akun + tour "Yang baru" ----------
-    // Baris hub hanya ultra-compact: tidak ada preferensi
-    // kepadatan. Kunci lama "hubDensity" di prefs pengguna
-    // lama dibiarkan yatim (tidak dibaca lagi, tidak berbahaya).
-
-    /** Urutan daftar hub terpilih, awet restart. */
-    var hubSortRaw: String?
-        get() = prefs.getString(KEY_HUB_SORT, null)
-        set(value) = prefs.edit().putString(KEY_HUB_SORT, value).apply()
-
-    /** Versi tour "Yang baru" yang sudah dilihat/dilewati. */
-    var whatsNewSeenVersion: String?
-        get() = prefs.getString(KEY_WHATS_NEW_SEEN, null)
-        set(value) {
-            prefs.edit().putString(KEY_WHATS_NEW_SEEN, value).commit()
-        }
-
-    /**
-     * Log aktivitas hub (maks [ACTIVITY_LOG_CAP]): nama akun +
-     * jenis peristiwa + waktu saja. Tanpa isi chat/URL/rahasia.
-     */
-    fun activityLog(): List<ActivityEntry> {
-        val raw = prefs.getString(KEY_ACTIVITY_LOG, null)
-            ?: return emptyList()
-        return try {
-            val arr = JSONArray(raw)
-            (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                val kind = ActivityKind.entries.firstOrNull {
-                    it.name == o.optString("kind", "")
-                } ?: return@mapNotNull null
-                val name = o.optString("name")
-                if (name.isEmpty()) return@mapNotNull null
-                ActivityEntry(
-                    atMs = o.optLong("at"),
-                    accountId = o.optString("id"),
-                    accountName = name,
-                    kind = kind,
-                    count = o.optInt("count", 1).coerceAtLeast(1)
-                )
-            }.take(ACTIVITY_LOG_CAP)
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-
-    fun saveActivityLog(log: List<ActivityEntry>) {
-        val arr = JSONArray()
-        for (entry in log.take(ACTIVITY_LOG_CAP)) {
-            arr.put(
-                JSONObject()
-                    .put("at", entry.atMs)
-                    .put("id", entry.accountId)
-                    .put("name", entry.accountName)
-                    .put("kind", entry.kind.name)
-                    .put("count", entry.count)
-            )
-        }
-        prefs.edit().putString(KEY_ACTIVITY_LOG, arr.toString()).apply()
-    }
-
-    // ---------- keadaan VPN terakhir (untuk startup fail-closed) ----------
-    var vpnDesiredOn: Boolean
-        get() = prefs.getBoolean(KEY_VPN_DESIRED, false)
-        set(value) { prefs.edit().putBoolean(KEY_VPN_DESIRED, value).commit() }
-
-    private fun profileFile(id: String): File {
-        // id selalu UUID dari kita; tetap saring supaya tidak ada path traversal.
-        val safe = id.replace(Regex("[^A-Za-z0-9-]"), "")
-        return File(profilesDir, "$safe.enc")
-    }
 
     private fun keystoreKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -548,13 +396,11 @@ class Store(context: Context) {
         private const val KEY_UPDATE_KNOWN = "lastKnownUpdateVersion"
         private const val KEY_UPDATE_LAST_CHECK = "lastUpdateCheckMs"
         private const val KEY_DOWNLOAD_TREE = "downloadTreeUri"
+        private const val KEY_NOTIFY_PROXY = "notifyProxyEvents"
+        // Kunci lama era VPN: dibiarkan supaya deteksi data lama tetap jalan.
         private const val KEY_NOTIFY_VPN = "notifyVpnEvents"
         private const val KEY_NOTIFY_DOWNLOAD = "notifyDownloads"
         private const val KEY_NOTIFY_SOUND = "notifySound"
-        private const val KEY_NOTIFY_AGENT = "notifyAgentEvents"
-        private const val KEY_HUB_SORT = "hubSort"
-        private const val KEY_WHATS_NEW_SEEN = "whatsNewSeenVersion"
-        private const val KEY_ACTIVITY_LOG = "activityLog"
         private const val KEY_RECENT_DOWNLOADS = "recentDownloads"
     }
 }

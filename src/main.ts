@@ -1,8 +1,23 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { PROVIDERS, providerById } from "./providers";
 import { applyStaticI18n, setUiLanguage, t, uiLanguage, type UiLanguage } from "./i18n";
 import { shouldShowWhatsNew, WHATS_NEW_VERSION } from "./whatsnew";
+
+type RoutePhase = "off" | "connecting" | "connected" | "failed";
+
+interface AccountProxy {
+  kind: string; // "socks5" | "http"
+  host: string;
+  port: number;
+  username: string;
+}
+
+interface ProxyTestResult {
+  ok: boolean;
+  exitIp: string | null;
+  latencyMs: number | null;
+  error: string | null;
+}
 
 interface Account {
   id: string;
@@ -24,34 +39,16 @@ interface Account {
   agent_status?: unknown;
   /** Unix seconds when the current agent status began. */
   statusSince?: number | null;
+  /** Per-account upstream proxy (no password). null = direct. */
+  proxy: AccountProxy | null;
+  /** True when a proxy password is saved for this account. */
+  hasProxyPassword: boolean;
+  /** "off" = no proxy (direct), "connecting", "connected" (verified),
+   *  "failed" (fail-closed: this account's traffic is blocked). */
+  routePhase: RoutePhase;
+  exitIp: string | null;
+  routeMessage: string | null;
 }
-
-interface AltProfileMeta {
-  id: string;
-  name: string;
-  kind: string; // "vless" | "vmess" | "ssh"
-  host: string;
-  port: number;
-  summary: string;
-  username: string | null;
-  hostKeyFingerprint: string | null;
-}
-
-interface VpnProfileMeta {
-  id: string;
-  name: string;
-  provider: string;
-  endpointHost: string;
-  endpointPort: number;
-  needsReimport: boolean;
-}
-
-type RoutePref =
-  | { kind: "direct" }
-  | { kind: "vpn" }
-  | { kind: "manual"; proxyType: string; host: string; port: number; username: string }
-  | { kind: "xray"; profileId: string }
-  | { kind: "ssh"; profileId: string };
 
 interface IsolationSettings {
   timezoneMode: string;
@@ -104,15 +101,7 @@ const LANGUAGES = [
 interface Snapshot {
   accounts: Account[];
   activeAccountId: string | null;
-  profiles: VpnProfileMeta[];
-  selectedProfileId: string | null;
-  route: RoutePref;
-  phase: "off" | "connecting" | "connected" | "failed";
-  publicIp: string | null;
-  directIp: string | null;
-  message: string | null;
   encryptionAvailable: boolean;
-  manualPasswordNeedsReentry: boolean;
   warnings: string[];
   theme: string;
   version: string;
@@ -121,7 +110,6 @@ interface Snapshot {
   zoom: number;
   checkUpdates: boolean;
   closeToTray: boolean;
-  hotkey: string;
   lockEnabled: boolean;
   autoLockMinutes: number;
   locked: boolean;
@@ -130,7 +118,6 @@ interface Snapshot {
   tourDone: boolean;
   whatsNewSeenVersion: string | null;
   needsOnboarding: boolean;
-  altProfiles: AltProfileMeta[];
   skippedUpdateVersion: string | null;
   startupErrorFile: string | null;
   downloadDir: string | null;
@@ -152,9 +139,6 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 
 let snapshot: Snapshot | null = null;
 let staticI18nApplied = false;
-let connectingSince: number | null = null;
-let connectingTimer: number | undefined;
-let manualType = "socks5";
 let toastTimer: number | undefined;
 
 // ------------------------------------------------- profile hub state
@@ -164,7 +148,7 @@ let toastTimer: number | undefined;
 // command when it exists; localStorage is the fallback store. No
 // token/quota numbers are ever shown — session + agent status only.
 
-type PanelId = "accounts" | "route" | "privacy" | "settings";
+type PanelId = "accounts" | "privacy" | "settings";
 type AccountFilter = "all" | "on" | "sleeping" | "pinned";
 type AccountSort = "name" | "recent" | "pinned";
 type AgentStatusKind = "working" | "done" | "stuck" | "waiting-approval";
@@ -211,8 +195,8 @@ const TZ_COUNTRY: Record<string, string> = {
 };
 
 /** Country code pages effectively present as: timezone first
- *  (the route location), then the language region. "" when the
- *  user picked System isolation (no spoofed location to name). */
+ *  (the active account's proxy location), then the language region.
+ *  "" when the user picked System isolation (no spoofed location). */
 function routeCountryCode(snap: Snapshot): string {
   const eff = snap.effectiveIsolation;
   if (eff.timezone && TZ_COUNTRY[eff.timezone]) return TZ_COUNTRY[eff.timezone];
@@ -474,8 +458,11 @@ function backendActivity(snap: Snapshot): ActivityEntry[] {
 
 function toast(text: string) {
   const el = $("toast");
-  // Never stack the same message the route panel already shows.
-  if (snapshot?.message && text === snapshot.message) return;
+  // Never stack the same message the account status already shows.
+  const activeMessage = snapshot?.accounts.find(
+    (a) => a.id === snapshot?.activeAccountId,
+  )?.routeMessage;
+  if (activeMessage && text === activeMessage) return;
   el.textContent = text;
   el.classList.remove("hidden");
   window.clearTimeout(toastTimer);
@@ -488,9 +475,9 @@ function toast(text: string) {
 /**
  * While any overlay (modal, tour, language picker, lock screen) is
  * up, the shell behind it must not be reachable by keyboard: Tab
- * used to walk into the sidebar and Enter could toggle the VPN or
- * switch accounts behind the lock screen. `inert` blocks focus and
- * clicks on #app; overlays live outside #app and stay usable.
+ * used to walk into the sidebar and Enter could act on an account
+ * behind the lock screen. `inert` blocks focus and clicks on #app;
+ * overlays live outside #app and stay usable.
  */
 function syncOverlayInert() {
   const overlayOpen =
@@ -523,10 +510,8 @@ function fail(error: unknown) {
 
 /**
  * Double-click guard for actions where a second click creates a
- * duplicate (alt/SSH profile) or repeats work (update check,
- * clean-up). The button disables until the action settles. Not used
- * for route/VPN buttons: those must stay clickable to escape a
- * connecting route.
+ * duplicate or repeats work (update check, clean-up). The button
+ * disables until the action settles.
  */
 function busyClick(id: string, handler: () => Promise<void>) {
   const button = $<HTMLButtonElement>(id);
@@ -686,7 +671,7 @@ function toggleSidebar() {
 /** Switch which panel the 200px column shows (rail icons). */
 function setPanel(panel: PanelId) {
   activePanel = panel;
-  for (const id of ["accounts", "route", "privacy", "settings"] as PanelId[]) {
+  for (const id of ["accounts", "privacy", "settings"] as PanelId[]) {
     $(`panel-${id}`).classList.toggle("hidden", id !== panel);
   }
   document.querySelectorAll<HTMLButtonElement>(".rail-btn[data-panel]").forEach((button) => {
@@ -741,7 +726,11 @@ function wireRail() {
     search.select();
   });
   $("topbar-settings").addEventListener("click", () => showPanel("settings"));
-  $("status-route").addEventListener("click", () => showPanel("route"));
+  $("status-route").addEventListener("click", () => {
+    const active = snapshot?.accounts.find((a) => a.id === snapshot?.activeAccountId);
+    if (active) showAccountSheet(active, $("status-route"));
+    else showPanel("accounts");
+  });
   $("status-ram").addEventListener("click", () => showPanel("settings"));
   $("status-download").addEventListener("click", () => showPanel("settings"));
   $("status-warnings").addEventListener("click", () => showPanel("settings"));
@@ -1007,11 +996,9 @@ function applyTheme(theme: string) {
 }
 
 // List rebuild signatures: render() runs on every state-changed
-// event, and rebuilding the account/profile lists each time dropped
-// keyboard focus and swallowed clicks that landed mid-rebuild.
+// event, and rebuilding the lists each time dropped keyboard focus
+// and swallowed clicks that landed mid-rebuild.
 // Rebuild only when what the list shows actually changed.
-let lastProfileSig = "";
-let lastAltSig = "";
 let lastMediaSig = "";
 
 function snapshotLanguage(snap: Snapshot): UiLanguage {
@@ -1045,42 +1032,41 @@ function lastDownload(snap: Snapshot): { ext: string; at: number } | null {
   return best;
 }
 
-/** 22px status strip: route state, IP proof, timezone/language
- *  following the route, last measured RAM, last download. Every
- *  value comes from the snapshot/activity log — nothing invented. */
+/** 22px status strip: active account's proxy state, exit IP,
+ *  timezone/language of the active account, last measured RAM,
+ *  last download. Every value comes from the snapshot/activity log
+ *  — nothing invented. */
 function renderStatusStrip(snap: Snapshot) {
+  const active = snap.accounts.find((a) => a.id === snap.activeAccountId) ?? null;
+  const phase: RoutePhase = active?.routePhase ?? "off";
   const route = $("status-route");
   const routeText =
-    snap.phase === "connected"
-      ? snap.route.kind === "manual"
-        ? t("statusProxyOn")
-        : snap.route.kind === "xray"
-          ? t("statusXrayOn")
-          : snap.route.kind === "ssh"
-            ? t("statusSshOn")
-            : t("statusVpnOn")
-      : snap.phase === "connecting"
-        ? t("statusConnecting")
-        : snap.phase === "failed"
-          ? t("statusBlocked")
+    phase === "connected"
+      ? active?.exitIp
+        ? t("statusProxyOnIp", { ip: active.exitIp })
+        : t("statusProxyOn")
+      : phase === "connecting"
+        ? t("statusCheckingProxy")
+        : phase === "failed"
+          ? t("statusBlockedProxy")
           : t("statusDirect");
-  route.textContent = `${snap.phase === "connected" ? "● " : ""}${routeText}`;
+  route.textContent = `${phase === "connected" ? "● " : ""}${routeText}`;
   route.className = `status-item${
-    snap.phase === "connected"
+    phase === "connected"
       ? " route-on"
-      : snap.phase === "connecting"
+      : phase === "connecting"
         ? " route-busy"
-        : snap.phase === "failed"
+        : phase === "failed"
           ? " route-fail"
           : ""
   }`;
   $("status-ip").textContent =
-    snap.phase === "connected" && snap.publicIp
-      ? t("statusIpVerified", { ip: snap.publicIp })
-      : snap.phase === "off" && snap.publicIp
-        ? t("statusIpPublic", { ip: snap.publicIp })
-        : snap.phase === "connecting" || snap.phase === "failed"
-          ? t("statusIpUnverified")
+    phase === "connected" && active?.exitIp
+      ? t("statusIpVerified", { ip: active.exitIp })
+      : phase === "connecting" || phase === "failed"
+        ? t("statusIpUnverified")
+        : phase === "off"
+          ? t("statusIpNoProxy")
           : t("statusIpUnknown");
   const eff = snap.effectiveIsolation;
   $("status-iso").textContent = t("statusFollowsRoute", {
@@ -1131,246 +1117,71 @@ function render(snap: Snapshot, force = false) {
   $("version-note").textContent = `Muse Deck v${snap.version} · Rust + Tauri`;
   $("version-note").title = t("diagnosticsTitle");
 
-  const dot = $("route-dot");
-  const status = $("route-status");
-  const ipLine = $("route-ip");
-  const message = $("route-message");
-  const vpnSwitch = $<HTMLButtonElement>("vpn-switch");
+  const active = snap.accounts.find((a) => a.id === snap.activeAccountId) ?? null;
+  const activePhase: RoutePhase = active?.routePhase ?? "off";
   const banner = $("banner");
   const placeholderTitle = $("placeholder-title");
   const placeholderText = $("placeholder-text");
-  const routeActions = $("route-actions");
-
-  const vpnDesired = snap.route.kind === "vpn";
-  vpnSwitch.setAttribute("aria-checked", String(vpnDesired && snap.phase !== "failed"));
 
   banner.classList.add("hidden");
   banner.classList.remove("fail");
-  routeActions.classList.add("hidden");
+  banner.textContent = "";
 
-  // Never leave "Connecting…" without an exit: if it runs long, surface
-  // Try again / Use Direct even before the backend gives up.
-  if (snap.phase === "connecting") {
-    if (connectingSince === null) {
-      connectingSince = Date.now();
-      window.clearTimeout(connectingTimer);
-      connectingTimer = window.setTimeout(() => {
-        if (snapshot) render(snapshot);
-      }, 46000);
-    }
-  } else {
-    connectingSince = null;
-    window.clearTimeout(connectingTimer);
-  }
-  const connectingTooLong =
-    snap.phase === "connecting" &&
-    connectingSince !== null &&
-    Date.now() - connectingSince > 45000;
-  message.classList.remove("fail");
-  message.textContent = snap.message ?? "";
-
-  if (snap.phase === "off") {
-    dot.className = "dot dot-off";
-    status.textContent = t("direct");
-    ipLine.innerHTML = snap.publicIp
-      ? `${t("publicIp")} <strong>${escapeHtml(snap.publicIp)}</strong>`
-      : t("ipUnavailable");
-    placeholderTitle.textContent = t("preparing");
-    placeholderText.textContent = t("oneMoment");
-  } else if (snap.phase === "connecting") {
-    dot.className = "dot dot-busy";
-    const reconnecting = snap.message?.startsWith("Reconnecting") ?? false;
-    status.textContent = snap.locked
-      ? t("locked")
-      : reconnecting
-        ? t("reconnecting")
-      : snap.route.kind === "manual"
-        ? t("connectingProxy")
-        : snap.route.kind === "xray"
-          ? t("connectingXray")
-          : snap.route.kind === "ssh"
-            ? t("connectingSsh")
-            : t("connectingVpn");
-    ipLine.textContent = t("blockedUntilVerified");
+  if (activePhase === "connecting") {
     placeholderTitle.textContent = t("connecting");
     placeholderText.textContent = t("connectingPlaceholder");
-    if (connectingTooLong) {
-      routeActions.classList.remove("hidden");
-      message.textContent = t("connectingTooLong");
-    }
-  } else if (snap.phase === "connected") {
-    dot.className = "dot dot-on";
-    status.textContent =
-      snap.route.kind === "manual"
-        ? t("proxyConnected")
-        : snap.route.kind === "xray"
-          ? t("xrayConnected")
-          : snap.route.kind === "ssh"
-            ? t("sshConnected")
-            : t("vpnConnected");
-    ipLine.innerHTML =
-      snap.directIp && snap.publicIp
-        ? `<span class="from">${escapeHtml(snap.directIp)}</span> → <strong>${escapeHtml(snap.publicIp)}</strong>`
-        : snap.publicIp
-          ? `${t("publicIp")} <strong>${escapeHtml(snap.publicIp)}</strong>`
-          : "";
-    placeholderTitle.textContent = t("preparing");
-    placeholderText.textContent = t("oneMoment");
-  } else {
-    dot.className = "dot dot-fail";
-    status.textContent = t("blockedRouteFailed");
-    ipLine.textContent = t("blockedNothingLeaked");
-    message.classList.add("fail");
-    if (!snap.message) {
-      message.textContent = t("routeFailed");
-    }
-    // One source for the error: the route panel message above. The
-    // top banner used to repeat the same text (field screenshot
-    // v0.1.4 showed it three times with the toast).
-    banner.classList.add("hidden");
-    routeActions.classList.remove("hidden");
+  } else if (activePhase === "failed") {
+    // The old route panel is gone: the account sheet holds the full
+    // reason and the Retry button, so the banner carries the same
+    // plain-language message on the page itself.
+    banner.textContent = active?.routeMessage ?? t("routeFailed");
+    banner.classList.remove("hidden");
+    banner.classList.add("fail");
     placeholderTitle.textContent = t("trafficBlocked");
     placeholderText.textContent = t("trafficBlockedText");
+  } else if (!active) {
+    placeholderTitle.textContent = t("noAccountTitle");
+    placeholderText.textContent = t("noAccountText");
+  } else if (active.sleeping) {
+    placeholderTitle.textContent = t("accountSleepingTitle");
+    placeholderText.textContent = t("accountSleepingText");
+  } else {
+    placeholderTitle.textContent = t("preparing");
+    placeholderText.textContent = t("oneMoment");
   }
 
-  // A profile whose stored config cannot be decrypted can never
-  // connect by retrying: swap Try again for Re-import.
-  const selectedProfile = snap.profiles.find((p) => p.id === snap.selectedProfileId);
-  const needsReimport = Boolean(selectedProfile?.needsReimport);
-  $("route-reimport").classList.toggle("hidden", !needsReimport);
-  $("route-retry").classList.toggle("hidden", needsReimport && snap.route.kind === "vpn");
-  if (needsReimport && snap.phase !== "connected") {
-    routeActions.classList.remove("hidden");
-  }
-  $("manual-password-note").classList.toggle("hidden", !snap.manualPasswordNeedsReentry);
-
-  // Any visible route error gets a working exit, whatever the phase.
-  if (snap.message && snap.phase !== "connecting") {
-    routeActions.classList.remove("hidden");
-  }
-
-  // Route chip in the top bar: country · route state · timezone ·
-  // language, e.g. "SG · VPN on · Asia/Singapore · en-SG". Green
-  // only once the tunnel + IP proof passed (phase connected);
-  // click re-checks the public IP.
+  // Chip in the top bar: country · active account's proxy state ·
+  // timezone · language, e.g. "SG · Proxy on · Asia/Singapore ·
+  // en-SG". Green only once the proxy + exit IP are verified.
   currentCountryCode = routeCountryCode(snap);
   const ipChip = $("ip-chip");
   const routeLabel =
-    snap.phase === "connected"
-      ? snap.route.kind === "manual"
-        ? "Proxy"
-        : snap.route.kind === "xray"
-          ? "VLESS/VMess"
-          : snap.route.kind === "ssh"
-            ? "SSH"
-            : t("vpnOnShort")
-      : snap.phase === "connecting"
-        ? t("connecting").replace("…", "")
-        : snap.phase === "failed"
-          ? t("blocked")
-          : t("vpnOffShort");
+    activePhase === "connected"
+      ? t("proxyOnShort")
+      : activePhase === "connecting"
+        ? t("checkingProxy")
+        : activePhase === "failed"
+          ? t("blockedShort")
+          : t("direct");
   const effForChip = snap.effectiveIsolation;
-  ipChip.textContent = [
-    currentCountryCode || "—",
-    routeLabel,
+  const chipParts = [currentCountryCode || "—", routeLabel];
+  if (activePhase === "connected" && active?.exitIp) chipParts.push(active.exitIp);
+  chipParts.push(
     effForChip.timezone ?? t("systemTimezone"),
     effForChip.language ?? t("systemLanguage"),
-  ].join(" · ");
-  ipChip.className = `ip-chip ip-chip-${snap.phase}`;
+  );
+  ipChip.textContent = chipParts.join(" · ");
+  ipChip.className = `ip-chip ip-chip-${activePhase}`;
   renderStatusStrip(snap);
-  $("crypto-warning").classList.toggle("hidden", snap.encryptionAvailable);
   $("warnings").innerHTML = snap.warnings
     .filter((w) => !w.includes("keychain"))
     .map((w) => `<p class="note note-warn">${escapeHtml(w)}</p>`)
     .join("");
 
-  // Profiles (rebuild only when the shown data changed)
-  const profileSig = JSON.stringify([
-    uiLanguage(),
-    snap.selectedProfileId,
-    snap.profiles,
-  ]);
-  const select = $<HTMLSelectElement>("profile-select");
-  if (profileSig !== lastProfileSig) {
-  lastProfileSig = profileSig;
-  const selectWasFocused = document.activeElement === select;
-  select.innerHTML = "";
-  if (snap.profiles.length === 0) {
-    const option = document.createElement("option");
-    option.value = "";
-    option.textContent = t("noProfileYet");
-    select.appendChild(option);
-  }
-  for (const profile of snap.profiles) {
-    const option = document.createElement("option");
-    option.value = profile.id;
-    option.textContent = `${profile.name} · ${providerById(profile.provider).name}${profile.needsReimport ? t("needsReimportSuffix") : ""}`;
-    option.selected = profile.id === snap.selectedProfileId;
-    select.appendChild(option);
-  }
-
-  const profileList = $("profile-list");
-  profileList.innerHTML = "";
-  for (const profile of snap.profiles) {
-    const li = document.createElement("li");
-    li.innerHTML = `
-      <span class="p-name" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</span>
-      <span class="p-meta" title="${escapeHtml(profile.endpointHost)}:${profile.endpointPort}">${escapeHtml(profile.endpointHost)}:${profile.endpointPort}</span>
-      ${profile.needsReimport ? `<span class="badge badge-no">${t("needsReimport")}</span><button class="mini-btn" data-action="reimport">${t("reimportConf")}</button>` : ""}
-      <button class="mini-btn" data-action="rename">${t("rename")}</button>
-      <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
-    li.querySelector('[data-action="reimport"]')?.addEventListener("click", () => {
-      showImportFlow(profile);
-    });
-    li.querySelector('[data-action="rename"]')?.addEventListener("click", () => {
-      showModal({
-        title: t("renameProfile"),
-        input: { value: profile.name, placeholder: t("profileName") },
-        okLabel: t("save"),
-        onOk: async (value) => {
-          if (!value.trim()) throw t("nameRequired");
-          await invoke("rename_profile", {
-            profileId: profile.id,
-            name: value.trim(),
-          });
-        },
-      });
-    });
-    li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
-      showModal({
-        title: t("deleteProfileTitle"),
-        bodyHtml: `<p>${t("deleteProfileBody", { name: escapeHtml(profile.name) })}</p>`,
-        okLabel: t("delete"),
-        onOk: async () => {
-          await invoke("delete_profile", { profileId: profile.id });
-        },
-      });
-    });
-    profileList.appendChild(li);
-  }
-  select.title =
-    snap.profiles.find((profile) => profile.id === snap.selectedProfileId)
-      ?.name ?? "";
-  if (selectWasFocused) select.focus();
-  }
-
   // Accounts: ultra-compact column (search/filter/sort, bulk
   // sleep/wake, virtual list, radar, activity log).
   renderAccountHub(snap);
 
-  const active = snap.accounts.find((a) => a.id === snap.activeAccountId);
-  // "Preparing…" forever is a lie when there is nothing to prepare:
-  // no account yet, or the active account is asleep (restart with a
-  // sleeping active account used to sit on this placeholder).
-  if (snap.phase === "off" || snap.phase === "connected") {
-    if (!active) {
-      placeholderTitle.textContent = t("noAccountTitle");
-      placeholderText.textContent = t("noAccountText");
-    } else if (active.sleeping) {
-      placeholderTitle.textContent = t("accountSleepingTitle");
-      placeholderText.textContent = t("accountSleepingText");
-    }
-  }
   const urlPill = $("url-pill");
   const urlText = active?.lastUrl ?? "muse.ai";
   urlPill.textContent = urlText.replace(/^https:\/\//, "");
@@ -1415,7 +1226,6 @@ function render(snap: Snapshot, force = false) {
   };
   setChecked("set-check-updates", snap.checkUpdates);
   setChecked("set-close-tray", snap.closeToTray);
-  setSelect("set-hotkey", snap.hotkey);
   setSelect("set-auto-lock", String(snap.autoLockMinutes));
   document
     .querySelectorAll<HTMLOptionElement>("#set-auto-lock option")
@@ -1451,7 +1261,6 @@ function render(snap: Snapshot, force = false) {
   }
   if (!snap.locked && wasLocked) flushPendingMedia();
 
-  renderAltProfiles(snap);
   $("download-dir-note").textContent = snap.downloadDir ?? t("downloadFolderDefault");
   sidebarOpenPref = snap.sidebarOpen;
   syncDrawer();
@@ -1464,174 +1273,23 @@ function render(snap: Snapshot, force = false) {
   } else {
     startupNote.classList.add("hidden");
   }
-
-  // Prefill manual proxy form from saved route (never the password).
-  if (snap.route.kind === "manual") {
-    manualType = snap.route.proxyType === "http" ? "http" : "socks5";
-    updateManualSegments();
-    const host = $<HTMLInputElement>("manual-host");
-    const port = $<HTMLInputElement>("manual-port");
-    const user = $<HTMLInputElement>("manual-user");
-    if (document.activeElement !== host) host.value = snap.route.host;
-    if (document.activeElement !== port) port.value = String(snap.route.port);
-    if (document.activeElement !== user) user.value = snap.route.username;
-  }
 }
 
 // --------------------------------------------------------------- actions
 
-function updateManualSegments() {
-  for (const [id, type] of [
-    ["manual-type-socks5", "socks5"],
-    ["manual-type-http", "http"],
-  ] as const) {
-    $(id).classList.toggle("active", manualType === type);
-    $(id).setAttribute("aria-pressed", String(manualType === type));
-  }
-}
-
-async function setRoute(pref: RoutePref) {
-  try {
-    await invoke("set_route", { pref });
-  } catch (error) {
-    fail(error);
-  }
-}
-
-function providerGuideHtml(providerId: string): string {
-  const provider = providerById(providerId);
-  const badge =
-    provider.status === "wireguard"
-      ? `<span class="badge badge-ok">${t("wireguardSupported")}</span>`
-      : provider.status === "openvpn-only"
-        ? `<span class="badge badge-no">${t("openvpnOnly")}</span>`
-        : `<span class="badge badge-no">${t("notVerified")}</span>`;
-  const stepList =
-    uiLanguage() === "id" && provider.stepsId ? provider.stepsId : provider.steps;
-  const steps =
-    stepList.length > 0
-      ? `<ol>${stepList.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}</ol>`
-      : "";
-  const noteText =
-    uiLanguage() === "id" && provider.noteId ? provider.noteId : provider.note;
-  const note = noteText ? `<p class="provider-note">${escapeHtml(noteText)}</p>` : "";
-  const link = provider.guideUrl
-    ? `<p><a href="#" id="provider-guide-link">${t("openOfficialGuide", { name: escapeHtml(provider.name) })}</a></p>`
-    : "";
-  // The step-by-step guide lives in a closed <details>: it is long, and
-  // it must never decide the modal's height or push the footer buttons
-  // off-screen. Only the status badge shows up front.
-  return `<p>${badge}</p>
-    <details id="import-guide-details">
-      <summary>${t("howToConf")}</summary>
-      ${steps}${note}${link}
-      <p class="provider-note">${t("confPrivateKeyNote")}</p>
-    </details>`;
-}
-
-function showImportFlow(target?: VpnProfileMeta) {
-  const options = PROVIDERS.map(
-    (p) =>
-      `<option value="${p.id}"${target && p.id === target.provider ? " selected" : ""}>${escapeHtml(p.name)}${p.status === "wireguard" ? "" : t("notSupportedYetSuffix")}</option>`,
-  ).join("");
-  showModal({
-    title: target ? t("reimportTitle", { name: target.name }) : t("importProfileTitle"),
-    wide: true,
-    bodyHtml: `
-      ${target ? `<p class="provider-note">${t("reimportNote")}</p>` : ""}
-      <label class="field-label" for="import-provider">${t("provider")}</label>
-      <select id="import-provider">${options}</select>
-      <div id="import-guide"></div>
-      <label class="field-label" for="import-name">${t("profileName")}</label>
-      <input id="import-name" type="text" placeholder="${t("profileNamePlaceholder")}" autocomplete="off" value="${target ? escapeHtml(target.name) : ""}">
-      <details id="import-paste-box">
-        <summary>${t("pasteInstead")}</summary>
-        <label class="field-label" for="import-paste">${t("pasteWhole")}</label>
-        <textarea id="import-paste" rows="6" spellcheck="false" autocomplete="off" placeholder="[Interface]&#10;PrivateKey = …"></textarea>
-        <p class="provider-note">${t("pasteNote")}</p>
-      </details>
-    `,
-    okLabel: t("chooseConf"),
-    onOk: async () => {
-      const providerId = $<HTMLSelectElement>("import-provider").value;
-      const provider = providerById(providerId);
-      if (provider.status !== "wireguard") {
-        toast(t("cannotImportYet", { name: provider.name }));
-        return false;
-      }
-      const name =
-        $<HTMLInputElement>("import-name").value.trim() ||
-        t("profileSuffix", { name: provider.name });
-      const pasted = $<HTMLTextAreaElement>("import-paste").value.trim();
-      if (pasted) {
-        await invoke("import_profile_text", {
-          provider: providerId,
-          name,
-          text: pasted,
-          profileId: target?.id ?? null,
-        });
-        toast(target ? t("reimportedToast") : t("importedToast"));
-        return;
-      }
-      const path = await invoke<string | null>("pick_conf_file");
-      if (!path) {
-        toast(t("noFileChosen"));
-        return false;
-      }
-      await invoke("import_profile", {
-        provider: providerId,
-        name,
-        path,
-        profileId: target?.id ?? null,
-      });
-      toast(target ? t("reimportedToast") : t("importedToast"));
-    },
-  });
-  const select = $<HTMLSelectElement>("import-provider");
-  const guide = $("import-guide");
-  const update = () => {
-    guide.innerHTML = providerGuideHtml(select.value);
-    const link = document.getElementById("provider-guide-link");
-    link?.addEventListener("click", async (event) => {
-      event.preventDefault();
-      const url = providerById(select.value).guideUrl;
-      if (url) {
-        try {
-          await invoke("open_external", { url });
-        } catch (error) {
-          fail(error);
-        }
-      }
-    });
-    const okButton = $<HTMLButtonElement>("modal-ok");
-    okButton.disabled = providerById(select.value).status !== "wireguard";
-    okButton.style.opacity = okButton.disabled ? "0.45" : "1";
-  };
-  select.addEventListener("change", update);
-  update();
-  const paste = $<HTMLTextAreaElement>("import-paste");
-  paste.addEventListener("input", () => {
-    $<HTMLButtonElement>("modal-ok").textContent = paste.value.trim()
-      ? t("importPasted")
-      : t("chooseConf");
-  });
-}
-
 function showDiagnostics() {
   const snap = snapshot;
+  const active = snap?.accounts.find((a) => a.id === snap.activeAccountId);
+  const withProxy = snap?.accounts.filter((a) => a.proxy).length ?? 0;
   const lines = [
     `Muse Deck v${snap?.version ?? "?"}`,
-    `Route: ${snap?.route.kind ?? "?"} · phase: ${snap?.phase ?? "?"}`,
-    `Accounts: ${snap?.accounts.length ?? 0} · VPN profiles: ${snap?.profiles.length ?? 0} · alt profiles: ${snap?.altProfiles.length ?? 0}`,
+    `Accounts: ${snap?.accounts.length ?? 0} · with proxy: ${withProxy}`,
+    `Active route: ${active?.routePhase ?? "none"}${active?.exitIp ? ` · exit IP ${active.exitIp}` : ""}${active?.routeMessage ? ` · ${active.routeMessage}` : ""}`,
     `Startup error file: ${snap?.startupErrorFile ?? "none"}`,
     `Encryption available: ${snap?.encryptionAvailable ? "yes" : "no"}`,
-    `Profiles needing re-import: ${snap?.profiles.filter((p) => p.needsReimport).length ?? 0}`,
-    `Manual password needs re-entry: ${snap?.manualPasswordNeedsReentry ? "yes" : "no"}`,
     `Shell viewport: ${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio}x`,
     `Isolation: tz=${snap?.effectiveIsolation.timezone ?? "system"} lang=${snap?.effectiveIsolation.language ?? "system"} geo=${snap?.effectiveIsolation.geolocation ?? "?"} webrtcBlocked=${snap?.effectiveIsolation.blockWebrtc ?? "?"} (${snap?.effectiveIsolation.source ?? "?"})`,
     `Zoom: ${snap ? Math.round(snap.zoom * 100) : "?"}%`,
-    `Public IP shown: ${snap?.publicIp ?? "unknown"}`,
-    `Last message: ${snap?.message ?? "none"}`,
     ...(snap?.warnings.map((w) => `Warning: ${w}`) ?? []),
   ];
   showModal({
@@ -1645,85 +1303,6 @@ function showDiagnostics() {
       toast(t("diagnosticsCopied"));
     },
   });
-}
-
-// ------------------------------------------------- alternative routes
-// Optional extras under "Other route options"; WireGuard stays the
-// default route and its switch/profile UI is untouched.
-
-function renderAltProfiles(snap: Snapshot) {
-  const sig = JSON.stringify([uiLanguage(), snap.route, snap.altProfiles]);
-  if (sig === lastAltSig) return;
-  lastAltSig = sig;
-  const renderList = (listId: string, profiles: AltProfileMeta[]) => {
-    const list = $(listId);
-    list.innerHTML = "";
-    for (const profile of profiles) {
-      const inUse =
-        (snap.route.kind === "xray" || snap.route.kind === "ssh") &&
-        snap.route.profileId === profile.id;
-      const li = document.createElement("li");
-      li.className = "alt-item";
-      const hostKey =
-        profile.kind === "ssh"
-          ? `<span class="alt-meta">${profile.hostKeyFingerprint ? `${t("hostKeyFingerprint")}: ${escapeHtml(profile.hostKeyFingerprint)}` : t("hostKeyNotYet")}</span>`
-          : "";
-      li.innerHTML = `
-        <span class="p-main">
-          <span class="p-name" title="${escapeHtml(profile.name)}">${escapeHtml(profile.name)}</span>
-          <span class="alt-meta">${escapeHtml(profile.summary)} · ${escapeHtml(profile.host)}:${profile.port}</span>
-          ${hostKey}
-        </span>
-        ${inUse ? `<span class="badge badge-ok">${t("routeInUse")}</span>` : `<button class="mini-btn" data-action="use">${t("useRoute")}</button>`}
-        ${profile.kind === "ssh" && profile.hostKeyFingerprint ? `<button class="mini-btn" data-action="reset-key">${t("resetHostKey")}</button>` : ""}
-        <button class="mini-btn danger" data-action="delete">${t("delete")}</button>`;
-      li.querySelector('[data-action="use"]')?.addEventListener("click", async () => {
-        await setRoute(
-          profile.kind === "ssh"
-            ? { kind: "ssh", profileId: profile.id }
-            : { kind: "xray", profileId: profile.id },
-        );
-      });
-      li.querySelector('[data-action="reset-key"]')?.addEventListener("click", () => {
-        showModal({
-          title: t("resetHostKeyTitle"),
-          bodyHtml: `<p>${t("resetHostKeyBody")}</p>`,
-          okLabel: t("resetHostKey"),
-          onOk: async () => {
-            await invoke("reset_ssh_host_key", { profileId: profile.id });
-          },
-        });
-      });
-      li.querySelector('[data-action="delete"]')?.addEventListener("click", () => {
-        showModal({
-          title: t("deleteAltTitle"),
-          bodyHtml: `<p>${t("deleteAltBody", { name: escapeHtml(profile.name) })}</p>`,
-          okLabel: t("delete"),
-          onOk: async () => {
-            await invoke("delete_alt_profile", { profileId: profile.id });
-          },
-        });
-      });
-      list.appendChild(li);
-    }
-  };
-  renderList("alt-list", snap.altProfiles.filter((p) => p.kind !== "ssh"));
-  renderList("ssh-list", snap.altProfiles.filter((p) => p.kind === "ssh"));
-}
-
-let sshAuthMethod = "password";
-let sshKeyPath: string | null = null;
-
-function updateSshAuthSegments() {
-  for (const [id, method] of [
-    ["ssh-auth-password", "password"],
-    ["ssh-auth-key", "key"],
-  ] as const) {
-    $(id).classList.toggle("active", sshAuthMethod === method);
-    $(id).setAttribute("aria-pressed", String(sshAuthMethod === method));
-  }
-  $("ssh-password-box").classList.toggle("hidden", sshAuthMethod !== "password");
-  $("ssh-key-box").classList.toggle("hidden", sshAuthMethod !== "key");
 }
 
 // ------------------------------------------------- account e-mail,
@@ -2024,6 +1603,7 @@ function renderAccountHub(snap: Snapshot) {
       return [
         a.id, a.name, a.sleeping, a.sessionStatus, a.lastActiveAt,
         a.email, isPinned(a), info?.kind ?? "", info?.since ?? 0,
+        a.routePhase,
       ];
     }),
   ]);
@@ -2113,8 +1693,10 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     : account.sleeping
       ? t("chipSleeping")
       : sessionLabel(account);
-  li.setAttribute("aria-label", `${account.name} — ${statusText}`);
-  li.title = `${account.name} — ${statusText}`;
+  const proxyFailed = account.routePhase === "failed";
+  const rowLabel = `${account.name} — ${statusText}${proxyFailed ? ` — ${t("statusBlockedProxy")}` : ""}`;
+  li.setAttribute("aria-label", rowLabel);
+  li.title = rowLabel;
   const initial = escapeHtml(account.name.trim().charAt(0).toUpperCase() || "A");
   const on = !account.sleeping;
   li.innerHTML = `
@@ -2125,6 +1707,7 @@ function buildAccountRow(account: Account, index: number): HTMLLIElement {
     </span>
     <span class="account-main">
       <span class="account-name">${escapeHtml(account.name)}</span>
+      ${proxyFailed ? `<span class="dot dot-fail proxy-fail-dot" title="${escapeHtml(account.routeMessage ?? t("statusBlockedProxy"))}" aria-hidden="true"></span>` : ""}
     </span>
     <span class="country-code" aria-hidden="true">${escapeHtml(currentCountryCode || "—")}</span>
     <button class="pin-btn${pinned ? " pinned" : ""}" data-action="pin" type="button"
@@ -2374,12 +1957,89 @@ function closeInbox() {
 // ------------------------------------------------- account sheet
 // Full-screen detail/menu for one account (not a partial drawer):
 // every action stays reachable at narrow widths and large text.
+// The per-account proxy form lives here; its typed values and test
+// feedback are kept in module state so a state-changed snapshot
+// re-rendering the sheet never wipes what the user typed.
+
+type ProxyFeedbackKind = "ok" | "err" | "busy" | null;
+
+interface ProxyFormState {
+  accountId: string;
+  kind: string;
+  host: string;
+  port: string;
+  username: string;
+  password: string;
+  feedbackKind: ProxyFeedbackKind;
+  feedbackText: string;
+}
+
+let proxyForm: ProxyFormState | null = null;
+
+function initProxyForm(account: Account) {
+  const proxy = account.proxy;
+  proxyForm = {
+    accountId: account.id,
+    kind: proxy?.kind === "http" ? "http" : "socks5",
+    host: proxy?.host ?? "",
+    port: proxy ? String(proxy.port) : "",
+    username: proxy?.username ?? "",
+    password: "",
+    feedbackKind: null,
+    feedbackText: "",
+  };
+}
+
+function proxyFeedback(kind: ProxyFeedbackKind, text: string) {
+  if (!proxyForm) return;
+  proxyForm.feedbackKind = kind;
+  proxyForm.feedbackText = text;
+  const el = document.getElementById("proxy-test-result");
+  if (!el) return;
+  el.textContent = text;
+  el.className = `note${kind === "err" ? " note-warn" : kind === "ok" ? " note-ok" : ""}${text ? "" : " hidden"}`;
+}
+
+/** Validate the typed proxy form like the backend does, before an
+ *  invalid host can overwrite the saved proxy or password. */
+function readProxyForm(): {
+  kind: string;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+} | null {
+  const form = proxyForm;
+  if (!form) return null;
+  const host = form.host.trim();
+  const port = Number(form.port);
+  const username = form.username.trim();
+  if (
+    !host ||
+    host.length > 253 ||
+    !/^[A-Za-z0-9._:\[\]-]+$/.test(host) ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535
+  ) {
+    proxyFeedback("err", t("validProxy"));
+    return null;
+  }
+  return {
+    kind: form.kind === "http" ? "http" : "socks5",
+    host,
+    port,
+    username,
+    password: form.password,
+  };
+}
 
 let lastSheetSig = "";
 function showAccountSheet(account: Account, anchor: HTMLElement) {
   sheetAccountId = account.id;
   sheetReturnFocus = anchor;
   lastSheetSig = "";
+  initProxyForm(account);
   renderAccountSheet();
   $("account-sheet").classList.remove("hidden");
   syncNativeViewsHidden();
@@ -2390,6 +2050,7 @@ function showAccountSheet(account: Account, anchor: HTMLElement) {
 function closeAccountSheet() {
   if (sheetAccountId === null) return;
   sheetAccountId = null;
+  proxyForm = null;
   $("account-sheet").classList.add("hidden");
   syncNativeViewsHidden();
   syncOverlayInert();
@@ -2405,12 +2066,17 @@ function renderAccountSheet() {
     closeAccountSheet();
     return;
   }
+  if (!proxyForm || proxyForm.accountId !== account.id) initProxyForm(account);
+  const form = proxyForm;
+  if (!form) return;
   const info = agentStatusFor(snap, account);
   const pinned = isPinned(account);
   const sig = JSON.stringify([
     uiLanguage(), account.id, account.name, account.sleeping,
     account.sessionStatus, account.lastActiveAt, account.email,
     pinned, info?.kind ?? "",
+    account.proxy, account.hasProxyPassword,
+    account.routePhase, account.exitIp, account.routeMessage,
   ]);
   if (sig === lastSheetSig) return;
   lastSheetSig = sig;
@@ -2428,6 +2094,47 @@ function renderAccountSheet() {
     `<div class="sheet-row"><span class="sheet-row-label">${escapeHtml(label)}</span><span class="sheet-row-value">${escapeHtml(value)}</span></div>`;
   const actionRow = (action: string, label: string, cls = "") =>
     `<button type="button" class="sheet-action ${cls}" data-sheet="${action}">${escapeHtml(label)}</button>`;
+
+  const phase: RoutePhase = account.routePhase;
+  const phaseDot =
+    phase === "connected"
+      ? "dot-on"
+      : phase === "connecting"
+        ? "dot-busy"
+        : phase === "failed"
+          ? "dot-fail"
+          : "dot-off";
+  const routeStatusText =
+    phase === "connected"
+      ? t("proxyVerified", { ip: account.exitIp ?? "—" })
+      : phase === "connecting"
+        ? account.routeMessage ?? t("checkingProxy")
+        : phase === "failed"
+          ? account.routeMessage ?? t("routeFailed")
+          : t("routeOff");
+  const feedbackClass =
+    form.feedbackKind === "err"
+      ? " note-warn"
+      : form.feedbackKind === "ok"
+        ? " note-ok"
+        : "";
+
+  // Remember focus/selection inside the sheet body so a snapshot
+  // re-render while typing in the proxy fields keeps the caret.
+  const activeEl = document.activeElement as HTMLElement | null;
+  const restoreId =
+    activeEl && $("sheet-body").contains(activeEl) ? activeEl.id : "";
+  let selStart: number | null = null;
+  let selEnd: number | null = null;
+  if (restoreId && activeEl instanceof HTMLInputElement) {
+    try {
+      selStart = activeEl.selectionStart;
+      selEnd = activeEl.selectionEnd;
+    } catch {
+      // Input types like number do not support selection ranges.
+    }
+  }
+
   $("sheet-body").innerHTML = `
     <div class="sheet-hero">
       <span class="avatar avatar-large" style="background:${avatarColor(account)}">${initial}</span>
@@ -2436,6 +2143,38 @@ function renderAccountSheet() {
         <span class="account-sub">${escapeHtml(info ? agentStatusLabel(info.kind) : sessionLabel(account))}</span>
       </div>
       ${info ? `<span class="radar-dot radar-${info.kind}" title="${escapeHtml(agentStatusLabel(info.kind))}" aria-hidden="true"></span>` : ""}
+    </div>
+    <div class="sheet-group sheet-proxy" id="proxy-section">
+      <div class="sheet-proxy-head">
+        <strong>${escapeHtml(t("proxySection"))}</strong>
+        <span class="dot ${phaseDot}" aria-hidden="true"></span>
+      </div>
+      <div class="proxy-status-row">
+        <span id="proxy-route-status" class="note">${escapeHtml(routeStatusText)}</span>
+        ${phase === "failed" ? `<button id="proxy-retry" class="btn btn-secondary" type="button">${escapeHtml(t("retry"))}</button>` : ""}
+      </div>
+      <label class="field-label" for="proxy-kind">${escapeHtml(t("proxyType"))}</label>
+      <select id="proxy-kind">
+        <option value="socks5"${form.kind === "socks5" ? " selected" : ""}>SOCKS5</option>
+        <option value="http"${form.kind === "http" ? " selected" : ""}>HTTP</option>
+      </select>
+      <label class="field-label" for="proxy-host">${escapeHtml(t("host"))}</label>
+      <input id="proxy-host" type="text" autocomplete="off" spellcheck="false"
+        placeholder="${escapeHtml(t("proxyHostPlaceholder"))}">
+      <label class="field-label" for="proxy-port">${escapeHtml(t("port"))}</label>
+      <input id="proxy-port" type="number" min="1" max="65535" placeholder="1080">
+      <label class="field-label" for="proxy-username">${escapeHtml(t("usernameIfAny"))}</label>
+      <input id="proxy-username" type="text" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="proxy-password">${escapeHtml(t("passwordIfAny"))}</label>
+      <input id="proxy-password" type="password" autocomplete="off"
+        placeholder="${escapeHtml(account.hasProxyPassword ? t("passwordKeepSaved") : "")}">
+      <p id="proxy-test-result" class="note${feedbackClass}${form.feedbackText ? "" : " hidden"}">${escapeHtml(form.feedbackText)}</p>
+      <div class="row-gap">
+        <button id="proxy-test" class="btn btn-secondary" type="button">${escapeHtml(t("test"))}</button>
+        <button id="proxy-save" class="btn btn-primary" type="button">${escapeHtml(t("save"))}</button>
+        ${account.proxy ? `<button id="proxy-clear" class="btn btn-ghost" type="button">${escapeHtml(t("clearProxy"))}</button>` : ""}
+      </div>
+      <p class="note">${escapeHtml(t("proxyNote"))}</p>
     </div>
     <div class="sheet-group">
       ${detailRow(t("statusLabel"), sessionLabel(account))}
@@ -2456,6 +2195,185 @@ function renderAccountSheet() {
       ${actionRow("clear", t("clearProfileData"))}
       ${actionRow("delete", t("delete"), "sheet-action-danger")}
     </div>`;
+
+  // Restore the typed proxy values from module state (never wipe the
+  // form just because a snapshot re-rendered the sheet).
+  const kindSelect = $<HTMLSelectElement>("proxy-kind");
+  kindSelect.value = form.kind;
+  const hostInput = $<HTMLInputElement>("proxy-host");
+  hostInput.value = form.host;
+  const portInput = $<HTMLInputElement>("proxy-port");
+  portInput.value = form.port;
+  const userInput = $<HTMLInputElement>("proxy-username");
+  userInput.value = form.username;
+  const passInput = $<HTMLInputElement>("proxy-password");
+  passInput.value = form.password;
+  kindSelect.addEventListener("change", () => {
+    const current = proxyForm;
+    if (current) current.kind = kindSelect.value;
+  });
+  const bindField = (
+    input: HTMLInputElement,
+    key: "host" | "port" | "username" | "password",
+  ) => {
+    input.addEventListener("input", () => {
+      const current = proxyForm;
+      if (current) current[key] = input.value;
+    });
+  };
+  bindField(hostInput, "host");
+  bindField(portInput, "port");
+  bindField(userInput, "username");
+  bindField(passInput, "password");
+
+  $("proxy-test").addEventListener("click", async () => {
+    const values = readProxyForm();
+    if (!values) return;
+    const button = $<HTMLButtonElement>("proxy-test");
+    button.disabled = true;
+    proxyFeedback("busy", t("testingProxy"));
+    try {
+      const result = await invoke<ProxyTestResult>("test_account_proxy", {
+        kind: values.kind,
+        host: values.host,
+        port: values.port,
+        username: values.username,
+        password: values.password,
+      });
+      if (result.ok) {
+        proxyFeedback(
+          "ok",
+          t("proxyTestOk", {
+            ip: result.exitIp ?? "—",
+            ms: result.latencyMs ?? 0,
+          }),
+        );
+      } else {
+        proxyFeedback("err", result.error ?? t("proxyTestFailed"));
+      }
+    } catch (error) {
+      proxyFeedback(
+        "err",
+        typeof error === "string" ? error : t("somethingWrong"),
+      );
+    } finally {
+      const buttonNow = document.getElementById(
+        "proxy-test",
+      ) as HTMLButtonElement | null;
+      if (buttonNow) buttonNow.disabled = false;
+    }
+  });
+
+  $("proxy-save").addEventListener("click", async () => {
+    const values = readProxyForm();
+    if (!values) return;
+    const button = $<HTMLButtonElement>("proxy-save");
+    button.disabled = true;
+    proxyFeedback("busy", t("savingProxy"));
+    try {
+      const result = await invoke<Snapshot>("set_account_proxy", {
+        accountId: account.id,
+        kind: values.kind,
+        host: values.host,
+        port: values.port,
+        username: values.username,
+        password: values.password === "" ? null : values.password,
+      });
+      const current = proxyForm;
+      if (current && current.accountId === account.id) {
+        current.password = "";
+        current.feedbackKind = null;
+        current.feedbackText = "";
+      }
+      lastSheetSig = "";
+      if (result && typeof result === "object" && "accounts" in result) {
+        render(result);
+      }
+      toast(t("proxySaved"));
+    } catch (error) {
+      proxyFeedback(
+        "err",
+        typeof error === "string" ? error : t("somethingWrong"),
+      );
+      const buttonNow = document.getElementById(
+        "proxy-save",
+      ) as HTMLButtonElement | null;
+      if (buttonNow) buttonNow.disabled = false;
+    }
+  });
+
+  $("proxy-clear")?.addEventListener("click", async () => {
+    const button = document.getElementById(
+      "proxy-clear",
+    ) as HTMLButtonElement | null;
+    if (button) button.disabled = true;
+    try {
+      const result = await invoke<Snapshot>("clear_account_proxy", {
+        accountId: account.id,
+      });
+      const current = proxyForm;
+      if (current && current.accountId === account.id) {
+        current.kind = "socks5";
+        current.host = "";
+        current.port = "";
+        current.username = "";
+        current.password = "";
+        current.feedbackKind = null;
+        current.feedbackText = "";
+      }
+      lastSheetSig = "";
+      if (result && typeof result === "object" && "accounts" in result) {
+        render(result);
+      }
+      toast(t("proxyCleared"));
+    } catch (error) {
+      const buttonNow = document.getElementById(
+        "proxy-clear",
+      ) as HTMLButtonElement | null;
+      if (buttonNow) buttonNow.disabled = false;
+      fail(error);
+    }
+  });
+
+  $("proxy-retry")?.addEventListener("click", async () => {
+    const button = document.getElementById(
+      "proxy-retry",
+    ) as HTMLButtonElement | null;
+    if (button) button.disabled = true;
+    try {
+      const result = await invoke<Snapshot>("retry_account_route", {
+        accountId: account.id,
+      });
+      if (result && typeof result === "object" && "accounts" in result) {
+        render(result);
+      }
+    } catch (error) {
+      const buttonNow = document.getElementById(
+        "proxy-retry",
+      ) as HTMLButtonElement | null;
+      if (buttonNow) buttonNow.disabled = false;
+      fail(error);
+    }
+  });
+
+  if (restoreId) {
+    const el = document.getElementById(restoreId) as HTMLInputElement | null;
+    if (el) {
+      el.focus();
+      if (
+        selStart !== null &&
+        selEnd !== null &&
+        typeof el.setSelectionRange === "function"
+      ) {
+        try {
+          el.setSelectionRange(selStart, selEnd);
+        } catch {
+          // Input types like number do not support selection ranges.
+        }
+      }
+    }
+  }
+
   const fresh = () =>
     snapshot?.accounts.find((a) => a.id === sheetAccountId) ?? account;
   const on = (action: string, handler: () => void) => {
@@ -2693,174 +2611,7 @@ function showTidyModal() {
 }
 
 function wireEvents() {
-  document
-    .querySelector<HTMLLabelElement>('label[for="vpn-switch"]')
-    ?.addEventListener("click", () => $("vpn-switch").click());
-  $<HTMLButtonElement>("vpn-switch").addEventListener("click", async () => {
-    if (!snapshot) return;
-    if (snapshot.route.kind === "vpn" && snapshot.phase !== "failed") {
-      await setRoute({ kind: "direct" });
-    } else {
-      if (snapshot.profiles.length === 0) {
-        showImportFlow();
-        return;
-      }
-      const selected = snapshot.profiles.find((p) => p.id === snapshot?.selectedProfileId);
-      if (selected?.needsReimport) {
-        showImportFlow(selected);
-        return;
-      }
-      await setRoute({ kind: "vpn" });
-    }
-  });
-
-  $<HTMLSelectElement>("profile-select").addEventListener("change", async (event) => {
-    const profileId = (event.target as HTMLSelectElement).value;
-    if (!profileId) return;
-    try {
-      // Backend reconnects through the new profile when the route
-      // is VPN; a second set_route here raced that reconnect and
-      // restarted the tunnel twice.
-      await invoke("select_profile", { profileId });
-    } catch (error) {
-      fail(error);
-    }
-  });
-
   $("version-note").addEventListener("click", showDiagnostics);
-  $("import-profile").addEventListener("click", () => showImportFlow());
-  $("profile-help").addEventListener("click", () => showImportFlow());
-  $("route-retry").addEventListener("click", async () => {
-    try {
-      await invoke("retry_route");
-    } catch (error) {
-      fail(error);
-    }
-  });
-  $("route-direct").addEventListener("click", () => setRoute({ kind: "direct" }));
-  $("route-reimport").addEventListener("click", () => {
-    const selected = snapshot?.profiles.find((p) => p.id === snapshot?.selectedProfileId);
-    if (selected) showImportFlow(selected);
-  });
-
-  $("manual-type-socks5").addEventListener("click", () => {
-    manualType = "socks5";
-    updateManualSegments();
-  });
-  $("manual-type-http").addEventListener("click", () => {
-    manualType = "http";
-    updateManualSegments();
-  });
-  $("manual-apply").addEventListener("click", async () => {
-    const host = $<HTMLInputElement>("manual-host").value.trim();
-    const port = Number($<HTMLInputElement>("manual-port").value);
-    const username = $<HTMLInputElement>("manual-user").value.trim();
-    const password = $<HTMLInputElement>("manual-pass").value;
-    // Mirror the backend host rules here, before the password is
-    // saved: an invalid host used to overwrite the saved password
-    // and only then fail validation in set_route.
-    if (
-      !host ||
-      host.length > 253 ||
-      !/^[A-Za-z0-9._:\[\]-]+$/.test(host) ||
-      !Number.isInteger(port) ||
-      port < 1 ||
-      port > 65535
-    ) {
-      toast(t("validProxy"));
-      return;
-    }
-    try {
-      if (password) {
-        await invoke("set_manual_password", { password });
-        $<HTMLInputElement>("manual-pass").value = "";
-      }
-      await setRoute({ kind: "manual", proxyType: manualType, host, port, username });
-    } catch (error) {
-      fail(error);
-    }
-  });
-
-  // Optional alternative routes.
-  busyClick("alt-add", async () => {
-    const link = $<HTMLTextAreaElement>("alt-link").value.trim();
-    const name = $<HTMLInputElement>("alt-name").value.trim();
-    if (!link) {
-      toast(t("fillRequired"));
-      return;
-    }
-    try {
-      await invoke("import_alt_link", { name, link });
-      $<HTMLTextAreaElement>("alt-link").value = "";
-      $<HTMLInputElement>("alt-name").value = "";
-      toast(t("linkAdded"));
-    } catch (error) {
-      fail(error);
-    }
-  });
-  $("ssh-auth-password").addEventListener("click", () => {
-    sshAuthMethod = "password";
-    updateSshAuthSegments();
-  });
-  $("ssh-auth-key").addEventListener("click", () => {
-    sshAuthMethod = "key";
-    updateSshAuthSegments();
-  });
-  $("ssh-key-pick").addEventListener("click", async () => {
-    try {
-      const path = await invoke<string | null>("pick_ssh_key_file");
-      if (path) {
-        sshKeyPath = path;
-        $("ssh-key-state").textContent = t("sshKeyChosen");
-      }
-    } catch (error) {
-      fail(error);
-    }
-  });
-  busyClick("ssh-add", async () => {
-    const name = $<HTMLInputElement>("ssh-name").value.trim();
-    const host = $<HTMLInputElement>("ssh-host").value.trim();
-    const portText = $<HTMLInputElement>("ssh-port").value.trim();
-    const port = portText === "" ? 22 : Number(portText);
-    const username = $<HTMLInputElement>("ssh-user").value.trim();
-    if (!host || !username || !Number.isInteger(port) || port < 1 || port > 65535) {
-      toast(t("fillRequired"));
-      return;
-    }
-    try {
-      await invoke("save_ssh_profile", {
-        input: {
-          name,
-          host,
-          port,
-          username,
-        password:
-          sshAuthMethod === "password"
-            ? $<HTMLInputElement>("ssh-pass").value
-            : null,
-        keyPath: sshAuthMethod === "key" ? sshKeyPath : null,
-          keyPassphrase:
-            sshAuthMethod === "key"
-              ? $<HTMLInputElement>("ssh-key-pass").value || null
-              : null,
-        },
-      });
-      $<HTMLInputElement>("ssh-pass").value = "";
-      $<HTMLInputElement>("ssh-key-pass").value = "";
-      // Clear the whole form like the link form does: leaving it
-      // filled made a second click create a duplicate profile.
-      $<HTMLInputElement>("ssh-name").value = "";
-      $<HTMLInputElement>("ssh-host").value = "";
-      $<HTMLInputElement>("ssh-port").value = "";
-      $<HTMLInputElement>("ssh-user").value = "";
-      sshKeyPath = null;
-      $("ssh-key-state").textContent = "";
-      toast(t("sshAdded"));
-    } catch (error) {
-      fail(error);
-    }
-  });
-  updateSshAuthSegments();
 
   $("tidy-accounts").addEventListener("click", showTidyModal);
 
@@ -2914,19 +2665,10 @@ function wireEvents() {
     });
   }
 
-  busyClick("ip-chip", async () => {
-    // While connecting/failed the probe cannot run (fail-closed);
-    // saying "checking…" and doing nothing was a dead button.
-    if (snapshot && snapshot.phase !== "off" && snapshot.phase !== "connected") {
-      toast(t("blockedUntilVerified"));
-      return;
-    }
-    try {
-      await invoke("check_ip");
-      toast(t("checkingIp"));
-    } catch (error) {
-      fail(error);
-    }
+  $("ip-chip").addEventListener("click", () => {
+    const active = snapshot?.accounts.find((a) => a.id === snapshot?.activeAccountId);
+    if (active) showAccountSheet(active, $("ip-chip"));
+    else showPanel("accounts");
   });
 
   // Privacy isolation controls.
@@ -3064,7 +2806,6 @@ function wireEvents() {
       await invoke("set_app_settings", {
         checkUpdates: $<HTMLInputElement>("set-check-updates").checked,
         closeToTray: $<HTMLInputElement>("set-close-tray").checked,
-        hotkey: $<HTMLSelectElement>("set-hotkey").value,
         autoLockMinutes: Number($<HTMLSelectElement>("set-auto-lock").value),
       });
     } catch (error) {
@@ -3072,7 +2813,7 @@ function wireEvents() {
       if (snapshot) render(snapshot, true);
     }
   });
-  for (const id of ["set-check-updates", "set-close-tray", "set-hotkey", "set-auto-lock"]) {
+  for (const id of ["set-check-updates", "set-close-tray", "set-auto-lock"]) {
     $(id).addEventListener("change", applyAppSettings);
   }
 
@@ -3499,15 +3240,7 @@ const TOUR_STEPS: TourStep[] = [
   { target: null, titleKey: "tourWelcomeTitle", bodyKey: "tourWelcomeBody" },
   { target: "#rail", titleKey: "drawerStepTitle", bodyKey: "drawerStepBody", panel: "accounts" },
   { target: ".accounts", titleKey: "tourAccountsTitle", bodyKey: "tourAccountsBody", panel: "accounts" },
-  { target: "#import-profile", titleKey: "tourImportTitle", bodyKey: "tourImportBody", panel: "route" },
-  { target: "#vpn-switch", titleKey: "tourVpnTitle", bodyKey: "tourVpnBody", panel: "route" },
-  {
-    target: "#alt-box",
-    titleKey: "tourAltTitle",
-    bodyKey: "tourAltBody",
-    openDetails: "alt-box",
-    panel: "route",
-  },
+  { target: "#status-route", titleKey: "tourProxyTitle", bodyKey: "tourProxyBody", panel: "accounts" },
   {
     target: "#privacy-box",
     titleKey: "tourPrivacyTitle",

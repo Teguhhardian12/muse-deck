@@ -2,7 +2,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2"
   },
-  "description": "Many Muse accounts in one lightweight window, with a one-click built-in VPN.",
+  "description": "Many Muse accounts in one lightweight window, each with its own proxy.",
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "typescript": "^5.7.0",
@@ -13,11 +13,8 @@
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "dev": "vite",
-    "fetch:wireproxy": "node scripts/fetch-wireproxy.mjs",
     "tauri": "tauri",
-    "typecheck": "tsc --noEmit",
-    "fetch:xray": "node scripts/fetch-xray.mjs",
-    "fetch:engines": "node scripts/fetch-wireproxy.mjs && node scripts/fetch-xray.mjs"
+    "typecheck": "tsc --noEmit"
   },
   "type": "module",
   "version": "0.3.7"
