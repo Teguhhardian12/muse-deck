@@ -719,7 +719,7 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         })
-        overlayButtons.addView(smallButton(s("Hapus proxy akun ini", "Clear this account's proxy")).apply {
+        overlayButtons.addView(smallButton(s("Hapus proxy ini", "Clear this proxy")).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
