@@ -5,13 +5,13 @@
    bar/row heights are minimums, so large system text grows the
    shell instead of clipping it. */
 :root {
-  --canvas: #f5f5f7;
+  --canvas: #f7f6fd;
   --surface: #ffffff;
   --ink: #1d1d1f;
   --ink-2: rgba(0, 0, 0, 0.60);
   --ink-3: rgba(0, 0, 0, 0.40);
-  --accent: #0071e3;
-  --accent-link: #0066cc;
+  --accent: #492bff;
+  --accent-link: #3a1fd6;
   --hairline: rgba(0, 0, 0, 0.08);
   --fill: rgba(120, 120, 128, 0.12);
   --success: #34c759;
@@ -22,13 +22,13 @@
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 html[data-theme="dark"] {
-  --canvas: #000000;
-  --surface: #1c1c1e;
+  --canvas: #0b0c0f;
+  --surface: #17181d;
   --ink: #f5f5f7;
   --ink-2: rgba(245, 245, 247, 0.65);
   --ink-3: rgba(245, 245, 247, 0.40);
-  --accent: #2997ff;
-  --accent-link: #2997ff;
+  --accent: #7b5cff;
+  --accent-link: #7b5cff;
   --hairline: rgba(255, 255, 255, 0.14);
   --fill: rgba(120, 120, 128, 0.24);
   --shadow-card: none;

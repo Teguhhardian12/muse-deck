@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Dark tokens: canvas #000000, card #272729, accent #2997ff. -->
+    <!-- Dark tokens: canvas #000000, card #17181d, accent #7b5cff. -->
     <style name="Theme.MuseDeck" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="colorPrimary">#2997ff</item>
+        <item name="colorPrimary">#7b5cff</item>
         <item name="colorPrimaryDark">#000000</item>
-        <item name="colorAccent">#2997ff</item>
+        <item name="colorAccent">#7b5cff</item>
         <item name="android:windowBackground">#000000</item>
         <item name="android:statusBarColor">#000000</item>
         <item name="android:navigationBarColor">#000000</item>

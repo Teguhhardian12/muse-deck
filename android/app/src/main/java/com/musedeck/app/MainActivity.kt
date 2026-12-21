@@ -198,12 +198,12 @@ class MainActivity : AppCompatActivity() {
             Configuration.UI_MODE_NIGHT_YES
 
     // Token DESIGN.md (Apple-style): satu aksen, canvas tenang, tanpa slop.
-    private val canvas get() = if (night) Color.parseColor("#000000") else Color.parseColor("#f5f5f7")
-    private val card get() = if (night) Color.parseColor("#272729") else Color.WHITE
-    private val ink get() = if (night) Color.parseColor("#f5f5f7") else Color.parseColor("#1d1d1f")
+    private val canvas get() = if (night) Color.parseColor("#0b0c0f") else Color.parseColor("#f7f6fd")
+    private val card get() = if (night) Color.parseColor("#17181d") else Color.WHITE
+    private val ink get() = if (night) Color.parseColor("#f7f6fd") else Color.parseColor("#1d1d1f")
     private val inkSecondary
         get() = if (night) Color.argb(166, 245, 245, 247) else Color.argb(153, 0, 0, 0)
-    private val accent get() = if (night) Color.parseColor("#2997ff") else Color.parseColor("#0071e3")
+    private val accent get() = if (night) Color.parseColor("#7b5cff") else Color.parseColor("#492bff")
     private val hairline
         get() = if (night) Color.argb(36, 255, 255, 255) else Color.argb(20, 0, 0, 0)
     private val fillControl get() = Color.argb(31, 120, 120, 128)
